@@ -1,0 +1,18 @@
+/* Stamp My Photos admin. */
+.settings_page_stamp-my-photos .form-table .description + label { display: inline-block; margin-top: 1em; }
+.stamp-my-photos-grid .stamp-my-photos-pair { display: inline-block; margin: 0 2em .25em 0; white-space: nowrap; }
+.stamp-my-photos-preview-img { display: block; max-width: 100%; height: auto; border: 1px solid #c3c4c7; background: #f6f7f7; }
+.stamp-my-photos-preview.is-loading .stamp-my-photos-preview-img { opacity: .55; }
+.stamp-my-photos-preview-img[hidden] { display: none; }
+.stamp-my-photos-preview-note { padding: 12px; border: 1px solid #c3c4c7; background: #fff; }
+.stamp-my-photos-log summary { cursor: pointer; }
+.stamp-my-photos-field .stamp-my-photos-text { margin-top: 0; }
+.stamp-my-photos-field .stamp-my-photos-button { margin: 0 .5em .5em 0; }
+.stamp-my-photos-message { display: block; color: #50575e; }
+.column-stamp_my_photos { width: 7em; }
+.stamp-my-photos-status--upload, .stamp-my-photos-status--ondemand, .stamp-my-photos-status--outdated { font-weight: 600; }
+.stamp-my-photos-progress .button-link { margin: 0 0 .5em; }
+.stamp-my-photos-log-list { margin: 0 0 .5em 1.2em; list-style: disc; }
+.stamp-my-photos-logo-img { display: block; max-width: 240px; max-height: 96px; margin-bottom: .75em; padding: 8px; background: #8c8f94; }
+.stamp-my-photos-logo-img[hidden] { display: none; }
+.stamp-my-photos-logo .button-link { margin-left: .5em; line-height: 2.15; }
