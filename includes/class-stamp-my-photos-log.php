@@ -23,7 +23,7 @@ class Stamp_My_Photos_Log {
 	 * @param string $file    Optional file the message is about.
 	 */
 	public static function add( $message, $file = '' ) {
-		$line = $file ? $message . ' [' . wp_basename( $file ) . ']' : $message;
+		$line = Stamp_My_Photos_Clean::hide( $file ? $message . ' [' . wp_basename( $file ) . ']' : $message );
 
 		if ( defined( 'WP_DEBUG_LOG' ) && WP_DEBUG_LOG ) {
 			error_log( 'stamp_my_photos: ' . $line ); // phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log

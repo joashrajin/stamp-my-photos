@@ -9,6 +9,7 @@ A WordPress plugin that puts your own logo or text on your photos, on every new 
 - Keeps camera data, and the colour profile of RGB photos
 - Needs GD (no FreeType), and uses Imagick for the photo when WordPress does
 - Leaves imported images, photos sent in by visitors and WooCommerce downloadable files alone (the first two can be switched on)
+- Moves the clean files of photos you stamp later to a private folder, so the old addresses stop showing them
 - Keeps an old file that something on the site still uses, and lists it on the settings screen
 - Stamps nothing until you have set up your own mark
 

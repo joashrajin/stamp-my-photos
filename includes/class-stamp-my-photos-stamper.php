@@ -269,6 +269,107 @@ class Stamp_My_Photos_Stamper {
 	}
 
 	/**
+	 * Whether a file is a copy of a photo: all of it, or a part of it as
+	 * WordPress crops its sizes, which is as wide or as high as the photo.
+	 * A watermark on one of them, or other compression, makes no difference.
+	 *
+	 * @param string $file  File.
+	 * @param string $photo Photo.
+	 * @return bool|null Null when they cannot be compared.
+	 */
+	public static function shows( $file, $photo ) {
+		if ( ! is_file( $file ) || ! is_file( $photo ) ) {
+			return null;
+		}
+		$same = self::matches( $file, $photo, true );
+		if ( false === $same && ( Stamp_My_Photos_Jpeg::orientation( $file ) > 1 || Stamp_My_Photos_Jpeg::orientation( $photo ) > 1 ) ) {
+			// Some optimisers copy the pixels and forget how the camera was held.
+			$same = self::matches( $file, $photo, false );
+		}
+		return $same;
+	}
+
+	/**
+	 * The work of shows().
+	 *
+	 * @param string $file    File.
+	 * @param string $photo   Photo.
+	 * @param bool   $upright Whether to turn them as their EXIF data says.
+	 * @return bool|null
+	 */
+	private static function matches( $file, $photo, $upright ) {
+		$side = 48;
+		$part = self::view( $file, null, $side, $side, $upright );
+		$size = is_array( $part ) ? wp_getimagesize( $photo ) : false;
+		if ( ! $size || ! $size[0] || ! $size[1] ) {
+			return null;
+		}
+		$turned = $upright && Stamp_My_Photos_Jpeg::orientation( $photo ) > 4;
+		$shape  = $turned ? $size[1] / $size[0] : $size[0] / $size[1];
+		// How much of the photo's width (below 1) or height (above 1) the part has.
+		$cut = $part['wide'] / $part['high'] / $shape;
+		$w   = $cut < 0.98 ? (int) round( $side / $cut ) : $side;
+		$h   = $cut > 1.02 ? (int) round( $side * $cut ) : $side;
+		if ( max( $w, $h ) > 10 * $side ) {
+			return null;
+		}
+		$whole = self::view( $photo, null, $w, $h, $upright );
+		if ( ! is_array( $whole ) ) {
+			return null;
+		}
+		$one = self::soften( self::light( $part['pixels'] ), $side, $side );
+		$two = self::soften( self::light( $whole['pixels'] ), $w, $h );
+		$all = $side * $side;
+		for ( $left = 0; $left <= $w - $side; $left++ ) {
+			for ( $top = 0; $top <= $h - $side; $top++ ) {
+				$apart = 0;
+				$sums  = array( 0, 0, 0, 0, 0 );
+				for ( $at = 0; $at < $all; $at++ ) {
+					$a        = $one[ $at ];
+					$b        = $two[ ( $top + intdiv( $at, $side ) ) * $w + $left + $at % $side ];
+					$apart   += abs( $a - $b );
+					$sums[0] += $a;
+					$sums[1] += $b;
+					$sums[2] += $a * $a;
+					$sums[3] += $b * $b;
+					$sums[4] += $a * $b;
+				}
+				// Measured with crops of real photos: copies are at most 7.1 apart and
+				// at least 0.917 alike; of different photos, even sunsets with the same
+				// colours are more than 9.7 apart.
+				$apart /= $all;
+				$spread = sqrt( max( 0, $sums[2] - $sums[0] ** 2 / $all ) * max( 0, $sums[3] - $sums[1] ** 2 / $all ) ) / $all;
+				if ( $spread < 9 ? $apart < 3 : $apart < 8.5 && ( $sums[4] - $sums[0] * $sums[1] / $all ) / $all / $spread > 0.9 ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Averages each value with its neighbours to the right and below, so that
+	 * a crop that falls between two values makes less of a difference.
+	 *
+	 * @param float[] $values Values, row by row.
+	 * @param int     $w      Values in a row.
+	 * @param int     $h      Rows.
+	 * @return float[]
+	 */
+	private static function soften( array $values, $w, $h ) {
+		$out = array();
+		for ( $y = 0; $y < $h; $y++ ) {
+			$row  = $y * $w;
+			$next = min( $h - 1, $y + 1 ) * $w;
+			for ( $x = 0; $x < $w; $x++ ) {
+				$right = min( $w - 1, $x + 1 );
+				$out[] = ( $values[ $row + $x ] + $values[ $row + $right ] + $values[ $next + $x ] + $values[ $next + $right ] ) / 4;
+			}
+		}
+		return $out;
+	}
+
+	/**
 	 * How far two fingerprints of the marked area are apart.
 	 *
 	 * @param string $a Colours in hexadecimal.
@@ -404,20 +505,21 @@ class Stamp_My_Photos_Stamper {
 	 * A small upright view of a photo, and the fingerprint of the area where
 	 * the mark is.
 	 *
-	 * @param string     $file File.
-	 * @param array|null $box  Marked area as parts of the photo's sides.
-	 * @param int        $w    Width of the view, 0 for the photo's own shape.
-	 * @param int        $h    Height of the view.
+	 * @param string     $file    File.
+	 * @param array|null $box     Marked area as parts of the photo's sides.
+	 * @param int        $w       Width of the view, 0 for the photo's own shape.
+	 * @param int        $h       Height of the view.
+	 * @param bool       $upright Whether to turn it as its EXIF data says.
 	 * @return array{wide:int, high:int, w:int, h:int, pixels:int[], cells:string}|null|WP_Error
 	 *         Null when it is not a photo that can be stamped.
 	 */
-	private static function view( $file, $box, $w = 0, $h = 0 ) {
+	private static function view( $file, $box, $w = 0, $h = 0, $upright = true ) {
 		$mime = wp_get_image_mime( $file );
 		$size = in_array( $mime, self::mime_types(), true ) ? wp_getimagesize( $file ) : false;
 		if ( ! $size || ! $size[0] || ! $size[1] ) {
 			return null;
 		}
-		$turn = Stamp_My_Photos_Jpeg::orientation( $file );
+		$turn = $upright ? Stamp_My_Photos_Jpeg::orientation( $file ) : 1;
 		$wide = $turn > 4 ? $size[1] : $size[0];
 		$high = $turn > 4 ? $size[0] : $size[1];
 		if ( ! $w ) {
@@ -680,7 +782,7 @@ class Stamp_My_Photos_Stamper {
 				$result = self::stamp_gd( $src, $dest, $mime, $settings, $date, $quality, $editor_quality, $orientation, $stamp );
 			}
 		} catch ( Throwable $e ) {
-			$result = new WP_Error( 'stamp_my_photos_exception', $e->getMessage() );
+			$result = new WP_Error( 'stamp_my_photos_exception', Stamp_My_Photos_Clean::hide( $e->getMessage() ) );
 		}
 
 		if ( is_wp_error( $result ) ) {

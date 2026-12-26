@@ -17,8 +17,10 @@
  *   even that cannot run, "Remove watermark" finishes the undo later.
  * - Each post's exact replacements are recorded, so Remove gives back the
  *   content exactly as it was.
- * - Old files with a watermark stay for another week: cached pages, feeds and
- *   e-mails still show them. Clean files that the owner wants gone go at once.
+ * - Old files stay at their address for another week: cached pages, feeds and
+ *   e-mails still show them. Then those with a watermark are deleted, and clean
+ *   ones move to the private folder. "Remove watermark" puts them back under
+ *   their old names. Clean files that the owner wants gone go at once.
  * - Before old files are deleted, the whole site is searched for their names.
  *   What is still in use stays, and goes when the image itself is deleted.
  * - A file that is not as this plugin left it may have been retouched. Then
@@ -41,8 +43,21 @@ class Stamp_My_Photos_Ondemand {
 	const LEFT        = '_stamp_my_photos_left';
 	const KEPT        = '_stamp_my_photos_kept';
 	const LATER       = '_stamp_my_photos_later';
+	const MOVE_AT     = '_stamp_my_photos_move_at';
 	const LOCK_PREFIX = 'stamp_my_photos_lock_';
 	const LOCK_TTL    = 600;
+
+	/**
+	 * WordPress's own list of the files that the block editor uploaded for an
+	 * image, one name per row. It drops the names that go into the metadata.
+	 */
+	const SIDELOADED = '_wp_sideloaded_file';
+
+	/**
+	 * The clean files of an image that are in the private folder: "files" has
+	 * their new names by old name, "stay" lists those that could not be moved.
+	 */
+	const MOVED = '_stamp_my_photos_moved';
 
 	/**
 	 * Tables of other plugins are searched for file names up to this size.
@@ -141,6 +156,20 @@ class Stamp_My_Photos_Ondemand {
 	private static $tables = null;
 
 	/**
+	 * What same_picture() found.
+	 *
+	 * @var array<string, bool>
+	 */
+	private static $compared = array();
+
+	/**
+	 * What theme_text() found.
+	 *
+	 * @var string|null
+	 */
+	private static $theme_text = null;
+
+	/**
 	 * Hooks.
 	 */
 	public static function init() {
@@ -190,7 +219,7 @@ class Stamp_My_Photos_Ondemand {
 	 * @return string|false False to leave it out.
 	 */
 	public static function skip_import( $key ) {
-		return in_array( $key, array( self::BACKUP, self::LEFT, self::KEPT, self::LATER, Stamp_My_Photos_Clean::META ), true ) ? false : $key;
+		return in_array( $key, array( self::BACKUP, self::LEFT, self::KEPT, self::LATER, self::MOVE_AT, self::MOVED, Stamp_My_Photos_Clean::META ), true ) ? false : $key;
 	}
 
 	/**
@@ -203,16 +232,29 @@ class Stamp_My_Photos_Ondemand {
 		if ( self::hand_over( $id ) ) {
 			return;
 		}
-		$files = self::record_files( $id );
-		$keep  = array_merge( self::current_files( $id ), self::owned_elsewhere( $id, $files ) );
+		$files  = self::record_files( $id );
+		$backup = get_post_meta( $id, self::BACKUP, true );
+		$keep   = self::current_files( $id );
+		if ( is_array( $backup ) && ! empty( $backup['pending'] ) && ! empty( $backup['file'] ) ) {
+			// The metadata can still name a clean file that WordPress leaves.
+			$keep = array_diff( $keep, self::clean_set( $backup ) );
+		}
+		$keep = array_merge( $keep, self::owned_elsewhere( $id, $files ) );
 		// "photo.webp" next to "photo.jpg" can be a picture of its own.
 		$loose = preg_match( '/\.(?:webp|avif)$/i', (string) get_post_meta( $id, '_wp_attached_file', true ) ) ? array() : preg_grep( '/\.(?:webp|avif)$/', array_merge( $files, self::copies_of( $files ) ) );
+		// WordPress does not know these, so it would leave them, also where a post shows one.
+		$loose = array_merge( $loose, is_array( $backup ) && ! empty( $backup['more'] ) ? (array) $backup['more'] : array() );
 		// These were deleted once: a file with such a name can be someone else's by now.
 		foreach ( self::file_list( $id, self::LATER ) as $entry ) {
 			$loose = empty( $entry[2] ) ? $loose : array_merge( $loose, array_diff( $entry[1], self::file_list( $id, self::KEPT ) ) );
 		}
 		$loose = array_values( array_filter( array_unique( $loose ), array( __CLASS__, 'is_there' ) ) );
-		self::delete_set( $files, array_merge( $keep, $loose ? self::in_use( $id, $loose ) : array() ) );
+		$used  = $loose ? array_diff( self::in_use( $id, $loose ), $keep ) : array();
+		self::delete_set( $files, array_merge( $keep, $used ) );
+		if ( $used ) {
+			/* translators: %s: list of files. */
+			Stamp_My_Photos_Log::add( sprintf( __( 'The photo was deleted, but these files stayed, because something else on this site still uses them: %s', 'stamp-my-photos' ), self::names( $used ) ), (string) get_post_meta( $id, '_wp_attached_file', true ) );
+		}
 	}
 
 	/**
@@ -236,7 +278,11 @@ class Stamp_My_Photos_Ondemand {
 	 * @return string[] Files (relative).
 	 */
 	private static function record_files( $id, $lists = true ) {
-		$files  = $lists ? array_merge( self::file_list( $id, self::LEFT ), self::file_list( $id, self::KEPT ), ...array_column( self::file_list( $id, self::LATER ), 1 ) ) : array();
+		$files = $lists ? array_merge( self::file_list( $id, self::LEFT ), self::file_list( $id, self::KEPT ), ...array_column( self::file_list( $id, self::LATER ), 1 ) ) : array();
+		if ( $lists ) {
+			// Copies of an optimiser that something still used at the last move.
+			$files = array_merge( $files, self::still_public( $id ) );
+		}
 		$backup = get_post_meta( $id, self::BACKUP, true );
 		$backup = is_array( $backup ) ? $backup : array();
 		foreach ( array( $backup, isset( $backup['previous'] ) ? $backup['previous'] : null ) as $record ) {
@@ -244,7 +290,9 @@ class Stamp_My_Photos_Ondemand {
 				continue;
 			}
 			if ( empty( $record['deleted'] ) ) {
-				$files = array_merge( $files, array_values( self::clean_set( $record ) ) );
+				// Nothing is moved before a run has finished.
+				$clean = self::clean_set( $record );
+				$files = array_merge( $files, array_values( empty( $record['pending'] ) ? self::places( $id, $clean ) : $clean ) );
 			}
 			if ( ! empty( $record['kept'] ) && is_array( $record['kept'] ) ) {
 				$files = array_merge( $files, array_values( $record['kept'] ) );
@@ -295,7 +343,173 @@ class Stamp_My_Photos_Ondemand {
 	 */
 	private static function current_files( $id ) {
 		$meta = wp_get_attachment_metadata( $id, true );
-		return array_values( self::file_set( is_array( $meta ) ? $meta : array(), (string) get_post_meta( $id, '_wp_attached_file', true ) ) );
+		$meta = is_array( $meta ) ? $meta : array();
+		$file = (string) get_post_meta( $id, '_wp_attached_file', true );
+		return array_values( array_merge( self::file_set( $meta, $file ), self::companions( $meta, $file ) ) );
+	}
+
+	/**
+	 * Files that belong to an image but have no role of their own: the HEIC
+	 * that the browser made a JPEG of (WordPress 7.1 and later), the WebP and
+	 * AVIF versions that the plugin Modern Image Formats lists in the metadata,
+	 * and the full-size file, when the sizes were made again after the limit of
+	 * 2560 pixels was switched off (the "-scaled" copy stays the attached file).
+	 *
+	 * @param array  $meta         Attachment metadata.
+	 * @param string $attached_rel _wp_attached_file value.
+	 * @return array<string, string> Files (relative).
+	 */
+	private static function companions( array $meta, $attached_rel ) {
+		$dir = self::dir_of( $attached_rel );
+		$out = array();
+		if ( ! empty( $meta['source_image'] ) && is_string( $meta['source_image'] ) ) {
+			$out['source'] = $dir . wp_basename( $meta['source_image'] );
+		}
+		if ( ! empty( $meta['file'] ) && is_string( $meta['file'] ) && wp_basename( $meta['file'] ) !== wp_basename( $attached_rel ) ) {
+			$out['file'] = $dir . wp_basename( $meta['file'] );
+		}
+		$parts = array( 'full' => $meta ) + ( ! empty( $meta['sizes'] ) && is_array( $meta['sizes'] ) ? $meta['sizes'] : array() );
+		foreach ( $parts as $name => $part ) {
+			foreach ( is_array( $part ) && ! empty( $part['sources'] ) && is_array( $part['sources'] ) ? $part['sources'] : array() as $type => $source ) {
+				if ( ! empty( $source['file'] ) && is_string( $source['file'] ) ) {
+					$out[ "source:$name:$type" ] = $dir . wp_basename( $source['file'] );
+				}
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Files that WordPress made for an attachment and then left out of its
+	 * metadata. When the block editor uploads a large photo that has to be
+	 * turned upright, one of them is the untouched upload.
+	 *
+	 * @param int    $id           Attachment ID.
+	 * @param string $attached_rel _wp_attached_file value.
+	 * @return string[] Files (relative).
+	 */
+	private static function sideloaded( $id, $attached_rel ) {
+		$out = array();
+		foreach ( (array) get_post_meta( $id, self::SIDELOADED, false ) as $name ) {
+			if ( is_string( $name ) && '' !== $name ) {
+				$out[] = self::dir_of( $attached_rel ) . wp_basename( $name );
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Takes files off that list before they go. Their names are free then, and
+	 * a later upload of someone else can get one: WordPress lets the owner of
+	 * this image do as they like with every file on the list.
+	 *
+	 * @param int      $id    Attachment ID.
+	 * @param string[] $files Files (relative).
+	 */
+	private static function drop_sideloaded( $id, array $files ) {
+		foreach ( $files as $rel ) {
+			if ( '' !== wp_basename( $rel ) ) {
+				delete_post_meta( $id, self::SIDELOADED, wp_slash( wp_basename( $rel ) ) );
+			}
+		}
+	}
+
+	/**
+	 * Puts files back on that list that are at their old address again.
+	 *
+	 * @param int   $id     Attachment ID.
+	 * @param mixed $backup BACKUP value.
+	 */
+	private static function list_sideloaded( $id, $backup ) {
+		$files = is_array( $backup ) && ! empty( $backup['sideloaded'] ) ? (array) $backup['sideloaded'] : array();
+		foreach ( array_filter( $files, array( __CLASS__, 'is_there' ) ) as $rel ) {
+			if ( ! in_array( wp_basename( $rel ), (array) get_post_meta( $id, self::SIDELOADED, false ), true ) ) {
+				add_post_meta( $id, self::SIDELOADED, wp_slash( wp_basename( $rel ) ) );
+			}
+		}
+	}
+
+	/**
+	 * The files of a backup record that were on that list.
+	 *
+	 * @param int   $id     Attachment ID.
+	 * @param array $backup Backup record.
+	 * @return string[] Files (relative).
+	 */
+	private static function recorded_sideloads( $id, array $backup ) {
+		$files = array_merge( isset( $backup['sideloaded'] ) ? (array) $backup['sideloaded'] : array(), self::sideloaded( $id, $backup['file'] ) );
+		return array_values( array_unique( array_intersect( $files, isset( $backup['more'] ) ? (array) $backup['more'] : array() ) ) );
+	}
+
+	/**
+	 * The clean files of an image that its metadata does not name, for the
+	 * backup record.
+	 *
+	 * @param int        $id           Attachment ID.
+	 * @param array      $meta         Attachment metadata (clean).
+	 * @param string     $attached_rel _wp_attached_file value (clean).
+	 * @param array|null $core_backup  _wp_attachment_backup_sizes value (clean).
+	 * @param bool       $sizes        Whether to look in the folder for files
+	 *                                 that WordPress no longer lists, from an
+	 *                                 earlier theme, setting or edit. A name
+	 *                                 like "photo-640x480.jpg" is not enough:
+	 *                                 the file must show the photo.
+	 * @return string[] Files (relative).
+	 */
+	private static function unlisted( $id, array $meta, $attached_rel, $core_backup, $sizes ) {
+		$known = array_merge( self::file_set( $meta, $attached_rel ), self::companions( $meta, $attached_rel ), self::core_backup_files( $core_backup, $attached_rel ) );
+		$found = self::sideloaded( $id, $attached_rel );
+		if ( $sizes ) {
+			$dir     = self::dir_of( $attached_rel );
+			$stem    = preg_replace( '/(?:-e[0-9]{13}|-scaled|-rotated)+$/', '', pathinfo( isset( $known['original'] ) ? $known['original'] : $known['full'], PATHINFO_FILENAME ) );
+			$pattern = '/^' . preg_quote( $stem, '/' ) . '(?:-scaled|-rotated|-e[0-9]{13})*(?:-[0-9]+x[0-9]+)?\.(?i:jpe?g|jpe|webp)$/D';
+			$names   = @scandir( path_join( wp_get_upload_dir()['basedir'], untrailingslashit( $dir ) ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
+			$others  = array();
+			foreach ( preg_grep( $pattern, is_array( $names ) ? $names : array() ) as $name ) {
+				$others[] = $dir . $name;
+			}
+			$others = array_diff( $others, $known, $found );
+			$others = $others ? array_diff( $others, self::owned_elsewhere( $id, $others ) ) : array();
+			$photos = array_filter( array( $known['core:full-orig'] ?? '', $known['full'], $known['original'] ?? '' ) );
+			foreach ( $others as $rel ) {
+				// Only WordPress's image editor makes names like "photo-e1798242617627".
+				$ours = (bool) preg_match( '/^-(?:scaled-|rotated-)*e[0-9]{13}/', substr( wp_basename( $rel ), strlen( $stem ) ) );
+				foreach ( $ours ? array() : array_unique( $photos ) as $photo ) {
+					$ours = $ours || Stamp_My_Photos_Stamper::shows( self::upload_path( $rel ), self::upload_path( $photo ) );
+				}
+				if ( $ours ) {
+					$found[] = $rel;
+				}
+			}
+		}
+		$found = array_filter( array_diff( array_unique( $found ), $known ), array( __CLASS__, 'is_there' ) );
+		$found = preg_grep( '/-wm[0-9a-f]{6}/', $found, PREG_GREP_INVERT );
+		return array_values( array_diff( $found, self::owned_elsewhere( $id, $found ) ) );
+	}
+
+	/**
+	 * Clean files that had to stay at their old address at the last move.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return string[] Files (relative) that are still there.
+	 */
+	private static function still_public( $id ) {
+		$moved = get_post_meta( $id, self::MOVED, true );
+		return is_array( $moved ) && ! empty( $moved['stay'] ) ? array_values( array_filter( array_map( 'strval', (array) $moved['stay'] ), array( __CLASS__, 'is_there' ) ) ) : array();
+	}
+
+	/**
+	 * Unwatermarked files that could not be deleted, because something still
+	 * uses them, or because the search could not be finished: of a photo that
+	 * was stamped with "Delete the unwatermarked files" on.
+	 *
+	 * @param int   $id     Attachment ID.
+	 * @param mixed $backup BACKUP value.
+	 * @return string[] Files (relative) that are still there.
+	 */
+	private static function not_deleted( $id, $backup ) {
+		$files = is_array( $backup ) && ( ! empty( $backup['deleted'] ) || ( ! empty( $backup['wanted'] ) && ! get_post_meta( $id, self::MOVED, true ) ) ) ? self::file_list( $id, self::KEPT ) : array();
+		return array_values( array_filter( preg_grep( '/-wm[0-9a-f]{6}/', $files, PREG_GREP_INVERT ), array( __CLASS__, 'is_there' ) ) );
 	}
 
 	/**
@@ -339,7 +553,7 @@ class Stamp_My_Photos_Ondemand {
 	 * @return bool Whether they were passed on.
 	 */
 	private static function hand_over( $id ) {
-		$keys = array( self::META, self::BACKUP, self::LEFT, self::KEPT, self::LATER, self::DERIVED, Stamp_My_Photos_Clean::META );
+		$keys = array( self::META, self::BACKUP, self::LEFT, self::KEPT, self::LATER, self::DERIVED, self::MOVE_AT, self::MOVED, Stamp_My_Photos_Clean::META );
 		$mine = array();
 		foreach ( $keys as $key ) {
 			$value = get_post_meta( $id, $key, true );
@@ -395,7 +609,7 @@ class Stamp_My_Photos_Ondemand {
 	 */
 	private static function forget( $id ) {
 		self::let_go( $id, self::record_files( $id ), self::current_files( $id ), array(), 0 );
-		foreach ( array( self::META, self::BACKUP, self::DERIVED ) as $key ) {
+		foreach ( array( self::META, self::BACKUP, self::DERIVED, self::MOVE_AT, self::MOVED ) as $key ) {
 			delete_post_meta( $id, $key );
 		}
 		self::finish_deleting( $id );
@@ -403,18 +617,78 @@ class Stamp_My_Photos_Ondemand {
 	}
 
 	/**
-	 * Every clean file a backup record names, core's own editor backup
-	 * included.
+	 * Every clean file a backup record names, core's own editor backup and the
+	 * files that no post shows included.
 	 *
 	 * @param array $backup Backup record.
 	 * @return string[] Files (relative).
 	 */
 	private static function clean_set( array $backup ) {
-		$set = self::file_set( isset( $backup['meta'] ) && is_array( $backup['meta'] ) ? $backup['meta'] : array(), $backup['file'] );
+		$meta = isset( $backup['meta'] ) && is_array( $backup['meta'] ) ? $backup['meta'] : array();
+		$set  = array_merge( self::file_set( $meta, $backup['file'] ), self::companions( $meta, $backup['file'] ) );
 		if ( ! empty( $backup['core_backup'] ) && is_array( $backup['core_backup'] ) ) {
 			$set = array_merge( $set, self::core_backup_files( $backup['core_backup'], $backup['file'] ) );
 		}
+		foreach ( ! empty( $backup['more'] ) && is_array( $backup['more'] ) ? array_values( $backup['more'] ) : array() as $n => $rel ) {
+			$set[ 'more:' . $n ] = (string) $rel;
+		}
 		return $set;
+	}
+
+	/**
+	 * The clean files of an image that are in the private folder.
+	 *
+	 * A move or its way back that was interrupted leaves some files in one
+	 * place and some in the other. So the list alone does not count: a file is
+	 * where it is.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return array<string, string> Private names by old name (relative).
+	 */
+	private static function private_files( $id ) {
+		$moved = get_post_meta( $id, self::MOVED, true );
+		$out   = array();
+		foreach ( is_array( $moved ) && ! empty( $moved['files'] ) ? (array) $moved['files'] : array() as $rel => $private ) {
+			if ( Stamp_My_Photos_Clean::valid( $private ) && '' !== self::upload_path( $rel ) && self::is_there( $private ) ) {
+				$out[ $rel ] = $private;
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * Clean files that were moved to the private folder and are no longer
+	 * there, because someone emptied it or left it out of a site move.
+	 *
+	 * Their old names were free, so a file with such a name can be another
+	 * photo by now: it must never be taken for the clean one.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return array<string, string> Private names by old name (relative).
+	 */
+	private static function lost_files( $id ) {
+		$moved = get_post_meta( $id, self::MOVED, true );
+		if ( ! is_array( $moved ) || empty( $moved['files'] ) ) {
+			return array();
+		}
+		// "stay" has every file that a move or its way back was at work on.
+		$stay = array_flip( array_map( 'strval', isset( $moved['stay'] ) ? (array) $moved['stay'] : array() ) );
+		return array_filter( array_diff_key( (array) $moved['files'], $stay, self::private_files( $id ) ), array( 'Stamp_My_Photos_Clean', 'valid' ) );
+	}
+
+	/**
+	 * Where the clean files of an image are now.
+	 *
+	 * @param int      $id    Attachment ID.
+	 * @param string[] $files Files under their old names (relative).
+	 * @return string[] The same list, with the private names of moved files.
+	 */
+	private static function places( $id, array $files ) {
+		$private = self::private_files( $id ) + self::lost_files( $id );
+		foreach ( $files as $key => $rel ) {
+			$files[ $key ] = isset( $private[ $rel ] ) ? $private[ $rel ] : $rel;
+		}
+		return $files;
 	}
 
 	/**
@@ -481,7 +755,7 @@ class Stamp_My_Photos_Ondemand {
 			return '';
 		}
 		$uploads = wp_get_upload_dir();
-		$set     = self::file_set( $backup['meta'], $backup['file'], ! empty( $backup['edited'] ) );
+		$set     = self::places( $id, self::file_set( $backup['meta'], $backup['file'], ! empty( $backup['edited'] ) ) );
 		foreach ( array( 'original', 'full' ) as $role ) {
 			$path = isset( $set[ $role ] ) ? path_join( $uploads['basedir'], $set[ $role ] ) : '';
 			if ( '' !== $path && is_file( $path ) && in_array( wp_get_image_mime( $path ), Stamp_My_Photos_Stamper::mime_types(), true ) ) {
@@ -722,8 +996,13 @@ class Stamp_My_Photos_Ondemand {
 		$id = (int) $id;
 		// Taking the lock finishes what a run that died left to delete. For a
 		// few images at a time: it takes a search through the whole site.
-		if ( self::$finished < 3 && ( get_post_meta( $id, self::LEFT, true ) || self::due_files( $id )[0] ) && self::lock( $id ) ) {
+		$at  = (int) get_post_meta( $id, self::MOVE_AT, true );
+		$due = $at && $at <= time(); // WP-Cron is late, or off.
+		if ( self::$finished < 3 && ( $due || get_post_meta( $id, self::LEFT, true ) || self::due_files( $id )[0] ) && self::lock( $id ) ) {
 			++self::$finished;
+			if ( $due ) {
+				self::move_locked( $id );
+			}
 			self::unlock( $id );
 		}
 		$status = array_merge(
@@ -764,7 +1043,22 @@ class Stamp_My_Photos_Ondemand {
 			);
 		}
 		if ( is_array( $mark ) && ! empty( $mark['mode'] ) ) {
-			$out = self::describe_mark( $mark, self::clean_source( $id, $mark, $backup ) );
+			$out  = self::describe_mark( $mark, self::clean_source( $id, $mark, $backup ) );
+			$at   = (int) get_post_meta( $id, self::MOVE_AT, true );
+			$stay = self::still_public( $id );
+			$kept = self::not_deleted( $id, $backup );
+			if ( $kept ) {
+				/* translators: %s: list of files. */
+				$out['text'] .= ' ' . sprintf( __( 'These unwatermarked files could not be deleted, because something else on this site still uses them, or because the search could not be finished: %s. They are at their old, public addresses.', 'stamp-my-photos' ), self::names( $kept ) );
+			} elseif ( $stay && 'ondemand' === $mark['mode'] ) {
+				/* translators: %s: list of files. */
+				$out['text'] .= ' ' . sprintf( __( 'These clean files are still at their old, public addresses: %s.', 'stamp-my-photos' ), self::names( $stay ) );
+			} elseif ( $at > time() ) {
+				/* translators: %s: date. */
+				$out['text'] .= ' ' . sprintf( __( 'The clean files keep their old addresses until %s, because cached pages can still show them. Then they move to the private folder.', 'stamp-my-photos' ), wp_date( get_option( 'date_format' ), $at ) );
+			} elseif ( $out['can_remove'] && 'ondemand' === $mark['mode'] && ! get_post_meta( $id, self::MOVED, true ) ) {
+				$out['text'] .= ' ' . __( 'The clean files are still at their old, public addresses. Settings > Stamp My Photos has a button that moves them to the private folder.', 'stamp-my-photos' );
+			}
 			if ( self::changed_files( $id, $mark, true ) && ! self::is_edited( $id, get_attached_file( $id, true ) ) ) {
 				$out['text']   .= ' ' . __( 'Its file has changed since, as image optimisers do. If it is another picture now, "Add watermark" stamps it.', 'stamp-my-photos' );
 				$out['can_add'] = true;
@@ -1077,7 +1371,7 @@ class Stamp_My_Photos_Ondemand {
 		$ext      = strtolower( pathinfo( $source, PATHINFO_EXTENSION ) );
 		$original = $again ? wp_get_original_image_path( $id, true ) : $source;
 		$original = $original ? $original : $attached;
-		$stem     = preg_replace( '/(-e[0-9]{13}|-scaled|-rotated|-wm[0-9a-f]{6}|-nowm-[0-9a-f]{6})+$/', '', pathinfo( $original, PATHINFO_FILENAME ) );
+		$stem     = preg_replace( '/(-e[0-9]{13}|-scaled|-rotated|-wm[0-9a-f]{6}|-nowm-[0-9a-f]{6}(-original[0-9]*)?)+$/', '', pathinfo( $original, PATHINFO_FILENAME ) );
 		$hash     = substr( md5( $id . '|' . microtime() . '|' . wp_rand() ), 0, 6 );
 		$new_name = wp_unique_filename( $dir, $stem . ( $stamp ? '-wm' : '-nowm-' ) . $hash . '.' . $ext );
 		$new_file = $dir . '/' . $new_name;
@@ -1087,7 +1381,7 @@ class Stamp_My_Photos_Ondemand {
 		$image_meta = isset( $old_meta['image_meta'] ) && is_array( $old_meta['image_meta'] ) ? $old_meta['image_meta'] : array();
 
 		// Record how to undo the run before it writes anything.
-		$backup = array(
+		$backup               = array(
 			'file'        => $old_rel,
 			'meta'        => $old_meta,
 			'deleted'     => false,
@@ -1097,14 +1391,19 @@ class Stamp_My_Photos_Ondemand {
 			'edited'      => $edited,
 			'core_backup' => $core_backup,
 			'posts'       => array(),
+			'more'        => $again ? array() : array_values( array_diff( self::unlisted( $id, $old_meta, $old_rel, $core_backup, ! $delete ), $stale ) ),
 		);
+		$backup['sideloaded'] = self::recorded_sideloads( $id, $backup );
 		if ( ! empty( $job['mark'] ) ) {
 			$backup['mark']     = $job['mark'];
 			$backup['previous'] = $job['previous'];
 		}
-		self::save_record( $id, $backup );
+		if ( ! self::save_record( $id, $backup ) ) {
+			return self::not_stored( $original );
+		}
 		self::$running[ $id ] = array( 'posts' => array() );
 		self::ensure_shutdown();
+		$originals = array(); // Of a photo that gets new clean files.
 
 		if ( $stamp ) {
 			$date = Stamp_My_Photos_Stamper::photo_date( $image_meta, $source );
@@ -1127,9 +1426,12 @@ class Stamp_My_Photos_Ondemand {
 				return $result;
 			}
 			Stamp_My_Photos_Stamper::stash_meta( $new_file, $image_meta );
-		} elseif ( ! @copy( $source, $new_file ) || filesize( $source ) !== filesize( $new_file ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- reported below.
-			self::rollback( $id );
-			return new WP_Error( 'stamp_my_photos_write', __( 'The clean image could not be written.', 'stamp-my-photos' ) );
+		} else {
+			$originals = $job['previous'] ? self::copy_originals( $id, $job['previous'], $source, $new_file ) : array();
+			if ( null === $originals || ! self::copy_whole( $source, $new_file ) ) {
+				self::rollback( $id );
+				return new WP_Error( 'stamp_my_photos_write', __( 'The clean image could not be written.', 'stamp-my-photos' ) );
+			}
 		}
 		if ( ! self::keep_lock( $id ) ) {
 			return self::lost( $id );
@@ -1180,6 +1482,9 @@ class Stamp_My_Photos_Ondemand {
 			Stamp_My_Photos_Log::add( $message, $original );
 			return new WP_Error( 'stamp_my_photos_write', $message );
 		}
+		if ( isset( $originals['heic'] ) ) {
+			$new_meta[ empty( $new_meta['original_image'] ) && empty( $job['previous']['edited'] ) ? 'original_image' : 'source_image' ] = wp_basename( $originals['heic'] );
+		}
 		wp_update_attachment_metadata( $id, $new_meta );
 
 		// Each pre-edit file goes to the new file of the same role.
@@ -1210,10 +1515,11 @@ class Stamp_My_Photos_Ondemand {
 		} elseif ( $delete || $stale ) {
 			// For an edited image this includes the pre-edit files (core's
 			// editor backup), swapped in posts above.
-			$gone = $delete ? array_merge( array_values( $swap ), $stale ) : array_diff( $stale, $swap );
+			$gone = $delete ? array_merge( array_values( $swap ), array_values( self::companions( $old_meta, $old_rel ) ), $backup['more'], $stale ) : array_diff( $stale, $swap );
 			$kept = array_intersect( $swap, self::let_go( $id, $gone, $new_set, array_keys( $content['hits'] ), 0 ) );
 			// If every clean file is still in use, the image has a clean copy after all.
-			$delete = $delete && array_diff( $swap, $kept );
+			$backup['wanted'] = $delete;
+			$delete           = $delete && array_diff( $swap, $kept );
 		}
 		// Core's "Restore original image" would skip past the watermark: its
 		// record moves into this plugin's backup until the watermark is removed.
@@ -1223,25 +1529,21 @@ class Stamp_My_Photos_Ondemand {
 
 		// The mark first, the backup record last: until that one stops being
 		// "pending", every step above can be undone.
+		$mark = null;
 		if ( $stamp ) {
-			update_post_meta(
-				$id,
-				self::META,
-				array(
-					'style'   => $result['style'],
-					'version' => STAMP_MY_PHOTOS_DESIGN_VERSION,
-					'time'    => time(),
-					'mode'    => $again ? $job['mark']['mode'] : 'ondemand',
-					'tone'    => $result['tone'],
-					'engine'  => $result['engine'],
-					'logo'    => ! empty( $result['logo'] ),
-					'look'    => Stamp_My_Photos_Settings::look( $settings ),
-					'files'   => self::fingerprints( self::large_files( $id ) ),
-				) + Stamp_My_Photos_Stamper::identity( $result )
-			);
-		} else {
-			delete_post_meta( $id, self::META );
+			$mark = array(
+				'style'   => $result['style'],
+				'version' => STAMP_MY_PHOTOS_DESIGN_VERSION,
+				'time'    => time(),
+				'mode'    => $again ? $job['mark']['mode'] : 'ondemand',
+				'tone'    => $result['tone'],
+				'engine'  => $result['engine'],
+				'logo'    => ! empty( $result['logo'] ),
+				'look'    => Stamp_My_Photos_Settings::look( $settings ),
+				'files'   => self::fingerprints( self::large_files( $id ) ),
+			) + Stamp_My_Photos_Stamper::identity( $result );
 		}
+		$stored = self::store( $id, self::META, $mark );
 		if ( ! $again ) {
 			$backup['stamped'] = $new_rel;
 			$backup['deleted'] = (bool) $delete;
@@ -1251,7 +1553,10 @@ class Stamp_My_Photos_Ondemand {
 			if ( $delete ) {
 				$backup['core_backup'] = null;
 			}
-			self::save_record( $id, $backup );
+			$stored = $stored && self::save_record( $id, $backup );
+			if ( $stored ) {
+				self::store( $id, self::MOVED ); // It was about the picture that was here before.
+			}
 		} elseif ( $job['previous'] && $stamp ) {
 			// The record keeps pointing at the clean files; only the names of
 			// the stamped ones changed.
@@ -1259,14 +1564,41 @@ class Stamp_My_Photos_Ondemand {
 			$record['stamped']  = $new_rel;
 			$record['new_file'] = self::relative( $new_file );
 			$record['posts']    = self::join_records( isset( $record['posts'] ) && is_array( $record['posts'] ) ? $record['posts'] : array(), $content['hits'] );
-			self::save_record( $id, $record );
+			$stored             = $stored && self::save_record( $id, $record );
 		} else {
-			delete_post_meta( $id, self::BACKUP );
+			if ( $stored && $job['previous'] ) {
+				// Remove, with new names because the old ones are taken: the
+				// clean files in the private folder have done their work.
+				self::let_go( $id, array_values( self::places( $id, self::clean_set( $job['previous'] ) ) ), array_values( $new_set ), array(), 0 );
+				self::drop_sideloaded( $id, self::recorded_sideloads( $id, $job['previous'] ) );
+				foreach ( isset( $originals['sideloaded'] ) ? $originals['sideloaded'] : array() as $name ) {
+					add_post_meta( $id, self::SIDELOADED, wp_slash( $name ) );
+				}
+				if ( isset( $originals['before_edit'] ) ) {
+					update_post_meta( $id, self::CORE_BACKUP, wp_slash( array( 'full-orig' => $originals['before_edit'] ) ) );
+				}
+			}
+			$stored = $stored && self::store( $id, self::BACKUP );
+			if ( $stored ) {
+				delete_post_meta( $id, self::MOVED );
+			} elseif ( $job['previous'] ) {
+				foreach ( isset( $originals['sideloaded'] ) ? $originals['sideloaded'] : array() as $name ) {
+					delete_post_meta( $id, self::SIDELOADED, wp_slash( $name ) );
+				}
+				self::list_sideloaded( $id, $job['previous'] );
+			}
+		}
+		if ( ! $stored ) {
+			// Without its records the run could not be undone later, or would
+			// look unfinished after the old files are gone.
+			self::rollback( $id );
+			return self::not_stored( $original );
 		}
 		unset( self::$running[ $id ] );
 		// Only now, with the run recorded as finished: a request that dies
 		// while deleting leaves a complete image, never one with no files.
 		self::finish_deleting( $id );
+		self::plan_move( $id, $again ? (int) $job['mark']['time'] : time() );
 		if ( ! $stamp || ( ! $again && ! empty( $job['mark'] ) ) ) {
 			Stamp_My_Photos_Clean::forget( $id );
 		}
@@ -1296,18 +1628,472 @@ class Stamp_My_Photos_Ondemand {
 	}
 
 	/**
-	 * How long old files with a watermark stay, in seconds.
+	 * How long old files stay at their address, in seconds.
 	 *
 	 * @return int
 	 */
 	private static function wait() {
 		/**
-		 * Filters how long the files of an earlier watermark stay on the server
-		 * after "Update watermark" or "Remove watermark", for cached pages.
+		 * Filters how long old files stay at their address after a change, for
+		 * cached pages: the clean files after "Add watermark", which then move
+		 * to the private folder, and the files of an earlier watermark after
+		 * "Update watermark" or "Remove watermark", which are then deleted.
 		 *
-		 * @param int $seconds A week by default. 0 deletes them at once.
+		 * @param int $seconds A week by default. 0 moves or deletes them at once.
 		 */
-		return max( 0, (int) apply_filters( 'stamp_my_photos_keep_old_files', WEEK_IN_SECONDS ) );
+		return min( 10 * YEAR_IN_SECONDS, max( 0, (int) apply_filters( 'stamp_my_photos_keep_old_files', WEEK_IN_SECONDS ) ) );
+	}
+
+	/**
+	 * Plans when the clean files of an image move to the private folder, or
+	 * moves them if it is time already.
+	 *
+	 * @param int $id    Attachment ID.
+	 * @param int $since When the image was watermarked first.
+	 */
+	private static function plan_move( $id, $since ) {
+		$backup = get_post_meta( $id, self::BACKUP, true );
+		if ( ! is_array( $backup ) || ! empty( $backup['deleted'] ) ) {
+			delete_post_meta( $id, self::MOVE_AT );
+			return;
+		}
+		if ( get_post_meta( $id, self::MOVED, true ) ) {
+			return; // Done before.
+		}
+		$at = $since + self::wait();
+		if ( $at <= time() ) {
+			self::move_locked( $id );
+			return;
+		}
+		$planned = (int) get_post_meta( $id, self::MOVE_AT, true );
+		$at      = $planned ? min( $planned, $at ) : $at;
+		update_post_meta( $id, self::MOVE_AT, $at );
+		self::plan( self::TIDY, $at );
+	}
+
+	/**
+	 * Moves the clean files of a watermarked image to the private folder now.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return array{moved:int, stay:int, names:string}|WP_Error Numbers of files,
+	 *         and the names of those that stay.
+	 */
+	public static function move( $id ) {
+		$id = (int) $id;
+		if ( ! self::lock( $id ) ) {
+			return new WP_Error( 'stamp_my_photos_busy', __( 'This image is being processed already.', 'stamp-my-photos' ) );
+		}
+		$result = self::move_locked( $id );
+		self::unlock( $id );
+		return $result;
+	}
+
+	/**
+	 * The part of move() that runs under the lock.
+	 *
+	 * The files are renamed, not copied: at no time is there no clean file, or
+	 * half of one. The new names are stored first, see private_files().
+	 *
+	 * @param int $id Attachment ID.
+	 * @return array{moved:int, stay:int, names:string}|WP_Error Numbers of files,
+	 *         and the names of those that stay.
+	 */
+	private static function move_locked( $id ) {
+		$backup = get_post_meta( $id, self::BACKUP, true );
+		if ( ! is_array( $backup ) || ! empty( $backup['deleted'] ) || empty( $backup['file'] ) ) {
+			delete_post_meta( $id, self::MOVE_AT );
+			return array(
+				'moved' => 0,
+				'stay'  => 0,
+				'names' => '',
+			);
+		}
+		// Until it is done: if this request dies, there is another try.
+		update_post_meta( $id, self::MOVE_AT, time() + DAY_IN_SECONDS );
+		self::plan( self::TIDY, time() + DAY_IN_SECONDS );
+		if ( ! empty( $backup['pending'] ) || ! empty( $backup['removing'] ) ) {
+			return new WP_Error( 'stamp_my_photos_pending', __( 'A watermark run on this image did not finish. Use "Remove watermark" to undo it first.', 'stamp-my-photos' ) );
+		}
+
+		foreach ( array_keys( isset( $backup['posts'] ) && is_array( $backup['posts'] ) ? $backup['posts'] : array() ) as $post_id ) {
+			if ( self::being_edited( $post_id ) ) {
+				// That editor may hold the old addresses and save them again.
+				$open = new WP_Error(
+					'stamp_my_photos_open',
+					/* translators: %s: title of a post. */
+					sprintf( __( 'The clean files were not moved to the private folder, because a post that uses this photo is open in the editor: %s. It is tried again the next day.', 'stamp-my-photos' ), self::title( $post_id ) )
+				);
+				Stamp_My_Photos_Log::add( $open->get_error_message(), $backup['file'] );
+				return $open;
+			}
+		}
+
+		if ( ! isset( $backup['more'] ) ) {
+			// Stamped with version 1.0.0, which did not look for these.
+			$backup['more']       = self::unlisted( $id, (array) $backup['meta'], $backup['file'], isset( $backup['core_backup'] ) ? $backup['core_backup'] : null, true );
+			$backup['sideloaded'] = self::recorded_sideloads( $id, $backup );
+			if ( ! self::save_record( $id, $backup ) ) {
+				return self::not_stored( $backup['file'] );
+			}
+		}
+		$record = get_post_meta( $id, self::MOVED, true );
+		$known  = is_array( $record ) && ! empty( $record['stay'] ) ? (array) $record['stay'] : array();
+		$names  = self::private_files( $id ) + self::lost_files( $id );
+		$clean  = array_unique( array_values( self::clean_set( $backup ) ) );
+		$now    = array_merge( self::current_files( $id ), array_values( self::core_backup_files( get_post_meta( $id, self::CORE_BACKUP, true ), (string) get_post_meta( $id, '_wp_attached_file', true ) ) ) );
+		$files  = array_values( array_filter( array_diff( $clean, array_keys( $names ), $now ), array( __CLASS__, 'is_there' ) ) );
+		// Copies that something used the last time.
+		$copies = array_values( array_filter( array_diff( $known, $clean, $now ), array( __CLASS__, 'is_there' ) ) );
+		$stay   = $files || $copies ? self::must_stay( $id, array_merge( $files, $copies ), $now, array(), $files ? $files[0] : $copies[0], $known ) : array();
+		$files  = array_values( array_diff( $files, $stay ) );
+		$copies = array_values( array_diff( array_unique( array_merge( $copies, self::own_copies( $id, $files ) ) ), $clean, $stay, $now ) );
+
+		$new = array();
+		foreach ( $files as $rel ) {
+			$new[ $rel ] = '' === self::upload_path( $rel ) ? '' : Stamp_My_Photos_Clean::new_name( $rel );
+		}
+		$record = array(
+			'files' => array_filter( array_merge( $names, $new ) ),
+			'stay'  => array_merge( $stay, $files, $copies ),
+		);
+		if ( ! self::store( $id, self::MOVED, $record ) ) {
+			return self::not_stored( $backup['file'] );
+		}
+		self::drop_sideloaded( $id, $files );
+		$stuck = array();
+		foreach ( $new as $rel => $private ) {
+			if ( '' === $private || ! self::rename_file( $rel, $private ) ) {
+				$stuck[] = $rel;
+				unset( $record['files'][ $rel ] );
+				continue;
+			}
+			// Optimisers and page caches listen to this, and drop what they have
+			// for the file. Nothing is deleted here: the file has its new name.
+			apply_filters( 'wp_delete_file', self::upload_path( $rel ) ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- core's own filter.
+		}
+		if ( array_diff( $stuck, $known ) ) {
+			Stamp_My_Photos_Log::add(
+				/* translators: %s: list of files. */
+				sprintf( __( 'These clean files could not be moved to the private folder, so they stayed at their old addresses: %s', 'stamp-my-photos' ), self::names( $stuck ) ),
+				$stuck[0]
+			);
+		}
+
+		$moved = array_values( array_diff( $files, $stuck ) );
+		// The names are free now, and the copies that an optimiser made go.
+		self::save_file_list( $id, self::KEPT, array_diff( self::file_list( $id, self::KEPT ), $moved, $copies ) );
+		self::save_file_list( $id, self::LEFT, array_merge( self::file_list( $id, self::LEFT ), $copies ) );
+		self::look_again( $id, array_merge( $moved, $copies ) );
+		$record['stay'] = array_values( array_unique( array_merge( $stay, $stuck ) ) );
+		update_post_meta( $id, self::MOVED, wp_slash( $record ) );
+		self::finish_deleting( $id );
+		delete_post_meta( $id, self::MOVE_AT );
+		return array(
+			'moved' => count( $moved ),
+			'stay'  => count( $record['stay'] ),
+			'names' => self::names( $record['stay'] ),
+		);
+	}
+
+	/**
+	 * Puts the clean files of an image back under their old names.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return bool Whether all of them are back.
+	 */
+	private static function put_back( $id ) {
+		$files = self::private_files( $id );
+		if ( $files ) {
+			// If this run dies, they are at public addresses again: the next
+			// day they are moved once more.
+			$record = array(
+				'files' => $files,
+				'stay'  => array_keys( $files ),
+			);
+			if ( ! self::store( $id, self::MOVED, $record ) ) {
+				return false;
+			}
+			update_post_meta( $id, self::MOVE_AT, time() + DAY_IN_SECONDS );
+			self::plan( self::TIDY, time() + DAY_IN_SECONDS );
+			// Translation plugins copy the records to the attachment of each
+			// language: for those, the files are back at the old names as well.
+			global $wpdb;
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			foreach ( $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND post_id <> %d AND meta_value LIKE %s", self::MOVED, $id, '%' . $wpdb->esc_like( reset( $files ) ) . '%' ) ) as $other ) {
+				$theirs = get_post_meta( (int) $other, self::MOVED, true );
+				if ( is_array( $theirs ) && ! empty( $theirs['files'] ) ) {
+					$theirs['stay'] = array_values( array_unique( array_merge( isset( $theirs['stay'] ) ? (array) $theirs['stay'] : array(), array_keys( array_intersect( (array) $theirs['files'], $files ) ) ) ) );
+					update_post_meta( (int) $other, self::MOVED, wp_slash( $theirs ) );
+				}
+			}
+		}
+		foreach ( $files as $rel => $private ) {
+			$path = self::upload_path( $rel );
+			if ( '' === $path || file_exists( $path ) || ! wp_mkdir_p( dirname( $path ) ) || ! self::rename_file( $private, $rel ) ) {
+				return false;
+			}
+		}
+		self::list_sideloaded( $id, get_post_meta( $id, self::BACKUP, true ) );
+		return true;
+	}
+
+	/**
+	 * Stores or deletes a value of an image, and reads it back. A database that
+	 * is full, locked or busy refuses it without a word, and the step after it
+	 * would rename or delete files that nobody finds again.
+	 *
+	 * @param int    $id    Attachment ID.
+	 * @param string $key   Meta key.
+	 * @param mixed  $value Value, or null to delete it.
+	 * @return bool Whether the database did it.
+	 */
+	private static function store( $id, $key, $value = null ) {
+		// Twice: a write that lost against another one works the next time.
+		for ( $try = 0; $try < 2; $try++ ) {
+			$done = null === $value ? delete_post_meta( $id, $key ) : update_post_meta( $id, $key, wp_slash( $value ) );
+			wp_cache_delete( $id, 'post_meta' );
+			$now = get_post_meta( $id, $key, true );
+			if ( null === $value ? '' === $now : ( $done || maybe_serialize( $now ) === maybe_serialize( $value ) ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Stores the metadata of an attachment, for other plugins too. They may
+	 * change it on the way, so only a value that is still the old one counts as
+	 * not stored.
+	 *
+	 * @param int   $id   Attachment ID.
+	 * @param array $meta Metadata.
+	 * @return bool Whether the database has it.
+	 */
+	private static function store_metadata( $id, array $meta ) {
+		$before = maybe_serialize( get_post_meta( $id, '_wp_attachment_metadata', true ) );
+		$sent   = $meta;
+		$note   = static function ( $data ) use ( &$sent ) {
+			$sent = $data;
+			return $data;
+		};
+		$done   = false;
+		add_filter( 'wp_update_attachment_metadata', $note, PHP_INT_MAX );
+		for ( $try = 0; $try < 2 && ! $done; $try++ ) {
+			wp_update_attachment_metadata( $id, $meta );
+			wp_cache_delete( $id, 'post_meta' );
+			$now = maybe_serialize( get_post_meta( $id, '_wp_attachment_metadata', true ) );
+			// The same as before is right if an earlier try had stored it.
+			$done = $now !== $before || ( $sent ? maybe_serialize( wp_unslash( $sent ) ) : '' ) === $now;
+		}
+		remove_filter( 'wp_update_attachment_metadata', $note, PHP_INT_MAX );
+		return $done;
+	}
+
+	/**
+	 * The error for a record that the database did not take.
+	 *
+	 * @param string $file File name for the log.
+	 * @return WP_Error
+	 */
+	private static function not_stored( $file ) {
+		$error = new WP_Error( 'stamp_my_photos_database', __( 'Nothing was changed, because the database of this site did not store the record of this step. It may be full or busy.', 'stamp-my-photos' ) );
+		Stamp_My_Photos_Log::add( $error->get_error_message(), $file );
+		return $error;
+	}
+
+	/**
+	 * The error for a "Remove watermark" that the database stopped half-way.
+	 *
+	 * @return WP_Error
+	 */
+	private static function unfinished() {
+		return new WP_Error( 'stamp_my_photos_database', __( 'Not finished, because the database of this site did not store the record of this step. It may be full or busy. Use "Remove watermark" again later.', 'stamp-my-photos' ) );
+	}
+
+	/**
+	 * Whether another file has the old name of a clean file in the private
+	 * folder by now.
+	 *
+	 * @param int $id Attachment ID.
+	 * @return bool
+	 */
+	private static function names_taken( $id ) {
+		return (bool) array_filter( array_keys( self::private_files( $id ) ), array( __CLASS__, 'is_there' ) );
+	}
+
+	/**
+	 * Renames a file inside the uploads folder.
+	 *
+	 * @param string $from File (relative).
+	 * @param string $to   New name (relative).
+	 * @return bool
+	 */
+	private static function rename_file( $from, $to ) {
+		$from = self::upload_path( $from );
+		$to   = self::upload_path( $to );
+		if ( '' === $from || '' === $to ) {
+			return false;
+		}
+		$done = @rename( $from, $to ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.rename_rename -- the caller reports it; WP_Filesystem can need a password.
+		clearstatcache();
+		return $done && is_file( $to );
+	}
+
+	/**
+	 * Copies a file, and checks that all of it arrived.
+	 *
+	 * @param string $from Path.
+	 * @param string $to   Path.
+	 * @return bool
+	 */
+	private static function copy_whole( $from, $to ) {
+		return @copy( $from, $to ) && filesize( $from ) === filesize( $to ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- the caller reports it.
+	}
+
+	/**
+	 * When "Remove watermark" gives a photo new file names, its new files are
+	 * made from one clean file. This also copies the files that cannot be made
+	 * from that one: a HEIC original, the untouched upload of a photo that
+	 * WordPress turned upright, and the version from before an edit in core's
+	 * image editor, for "Restore original image".
+	 *
+	 * All names start like the new file's, see made_files(): if the run fails,
+	 * the copies go again.
+	 *
+	 * @param int    $id       Attachment ID.
+	 * @param array  $backup   Backup record.
+	 * @param string $source   Path of the clean file the new ones are made from.
+	 * @param string $new_file Path of the new file.
+	 * @return array|null What was copied, or null when a copy failed: "heic"
+	 *                    (path), "sideloaded" (new names) and
+	 *                    "before_edit" (an entry for core's editor backup).
+	 */
+	private static function copy_originals( $id, array $backup, $source, $new_file ) {
+		$out   = array();
+		$base  = dirname( $new_file ) . '/' . pathinfo( $new_file, PATHINFO_FILENAME );
+		$meta  = (array) $backup['meta'];
+		$place = static function ( $rel ) use ( $id ) {
+			$path = self::upload_path( self::places( $id, array( $rel ) )[0] );
+			return '' !== $path && is_file( $path ) ? $path : '';
+		};
+
+		$set    = self::file_set( array_intersect_key( $meta, array( 'original_image' => 1 ) ), $backup['file'] );
+		$source = wp_normalize_path( $source );
+		$photos = Stamp_My_Photos_Stamper::mime_types();
+		foreach ( array( self::companions( $meta, $backup['file'] )['source'] ?? '', $set['original'] ?? '' ) as $rel ) {
+			$from = '' === $rel ? '' : $place( $rel );
+			if ( '' !== $from && $from !== $source && ! in_array( wp_get_image_mime( $from ), $photos, true ) ) {
+				$to = $base . '.' . strtolower( pathinfo( $rel, PATHINFO_EXTENSION ) );
+				if ( ! self::copy_whole( $from, $to ) ) {
+					return null;
+				}
+				$out['heic'] = $to;
+				break;
+			}
+		}
+
+		$n = 0;
+		foreach ( self::recorded_sideloads( $id, $backup ) as $rel ) {
+			$from = $place( $rel );
+			if ( '' !== $from ) {
+				$to = $base . '-original' . ( $n ? $n + 1 : '' ) . '.' . strtolower( pathinfo( $rel, PATHINFO_EXTENSION ) );
+				if ( ! self::copy_whole( $from, $to ) ) {
+					return null;
+				}
+				$out['sideloaded'][] = wp_basename( $to );
+				++$n;
+			}
+		}
+
+		if ( ! empty( $backup['edited'] ) ) {
+			$first = self::core_backup_files( isset( $backup['core_backup'] ) ? $backup['core_backup'] : null, $backup['file'] );
+			foreach ( array( $set['original'] ?? '', $first['core:full-orig'] ?? '' ) as $rel ) {
+				$from = '' === $rel ? '' : $place( $rel );
+				$size = '' !== $from && in_array( wp_get_image_mime( $from ), $photos, true ) ? wp_getimagesize( $from ) : false;
+				if ( $size ) {
+					$to = $base . '-original' . ( $n ? $n + 1 : '' ) . '.' . strtolower( pathinfo( $rel, PATHINFO_EXTENSION ) );
+					if ( ! self::copy_whole( $from, $to ) ) {
+						return null;
+					}
+					$out['before_edit'] = array(
+						'width'    => $size[0],
+						'height'   => $size[1],
+						'filesize' => filesize( $to ),
+						'file'     => wp_basename( $to ),
+					);
+					break;
+				}
+			}
+		}
+		return $out;
+	}
+
+	/**
+	 * The photos that were watermarked from the Media Library and still have
+	 * clean files at a public address.
+	 *
+	 * @param int $after Only IDs above this one.
+	 * @return int[] Attachment IDs, in order.
+	 */
+	public static function public_photos( $after = 0 ) {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT b.post_id FROM {$wpdb->postmeta} b LEFT JOIN {$wpdb->postmeta} m ON m.post_id = b.post_id AND m.meta_key = %s
+				WHERE b.meta_key = %s AND b.post_id > %d AND b.meta_value LIKE %s AND b.meta_value NOT LIKE %s AND ( m.meta_id IS NULL OR m.meta_value NOT LIKE %s ) ORDER BY b.post_id",
+				self::MOVED,
+				self::BACKUP,
+				$after,
+				'%' . $wpdb->esc_like( 's:7:"deleted";b:0;' ) . '%',
+				'%' . $wpdb->esc_like( 's:7:"pending";b:1;' ) . '%',
+				'%' . $wpdb->esc_like( 's:4:"stay";a:0:{}' ) . '%'
+			)
+		);
+		return array_map( 'intval', $ids );
+	}
+
+	/**
+	 * Photos with clean files that had to stay at their old address, because
+	 * something still uses them.
+	 *
+	 * @param int  $limit   How many photos at most.
+	 * @param bool $deleted Whether to list those that could not be deleted,
+	 *                      instead of those that could not be moved.
+	 * @return array{0:array<int, string>, 1:int} Lists of file names, by
+	 *                      attachment ID, and how many more photos there are.
+	 */
+	public static function staying( $limit, $deleted = false ) {
+		global $wpdb;
+		$out = array();
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		if ( $deleted ) {
+			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT k.post_id FROM {$wpdb->postmeta} k JOIN {$wpdb->postmeta} b ON b.post_id = k.post_id AND b.meta_key = %s WHERE k.meta_key = %s AND ( b.meta_value LIKE %s OR b.meta_value LIKE %s ) ORDER BY k.post_id", self::BACKUP, self::KEPT, '%' . $wpdb->esc_like( 's:7:"deleted";b:1;' ) . '%', '%' . $wpdb->esc_like( 's:6:"wanted";b:1;' ) . '%' ) );
+		} else {
+			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value NOT LIKE %s ORDER BY post_id", self::MOVED, '%' . $wpdb->esc_like( 's:4:"stay";a:0:{}' ) . '%' ) );
+		}
+		// phpcs:enable
+		$ids = array_map( 'intval', $ids );
+		while ( $ids && $limit > 0 ) {
+			$id    = array_shift( $ids );
+			$names = self::names( $deleted ? self::not_deleted( $id, get_post_meta( $id, self::BACKUP, true ) ) : self::still_public( $id ) );
+			if ( '' !== $names ) {
+				$out[ $id ] = $names;
+				--$limit;
+			}
+		}
+		return array( $out, count( $ids ) );
+	}
+
+	/**
+	 * The names of some files for a message. Those in the private folder are
+	 * left out: their names are not for anyone's eyes.
+	 *
+	 * @param string[] $files Files (relative).
+	 * @return string
+	 */
+	private static function names( array $files ) {
+		return implode( ', ', array_map( 'wp_basename', preg_grep( '#^' . Stamp_My_Photos_Clean::FOLDER . '/#', $files, PREG_GREP_INVERT ) ) );
 	}
 
 	/**
@@ -1338,14 +2124,25 @@ class Stamp_My_Photos_Ondemand {
 		$gone  = array_values( array_diff( $files, $kept, $now ) );
 		self::save_file_list( $id, self::KEPT, $kept );
 		self::save_file_list( $id, self::LEFT, array_merge( self::file_list( $id, self::LEFT ), $gone ) );
+		self::look_again( $id, $gone );
+		return $kept;
+	}
+
+	/**
+	 * Plans another look, in an hour and the next day, for files that are
+	 * deleted or moved: an optimiser that was at work on one of them can write
+	 * it once more.
+	 *
+	 * @param int      $id   Attachment ID.
+	 * @param string[] $gone Files (relative).
+	 */
+	private static function look_again( $id, array $gone ) {
 		if ( $gone ) {
-			// An optimiser that was at work on one of them can write it once
-			// more: another look in an hour, and the next day.
+			$later = self::file_list( $id, self::LATER );
 			array_push( $later, array( time() + HOUR_IN_SECONDS, $gone, true ), array( time() + DAY_IN_SECONDS, $gone, true ) );
 			update_post_meta( $id, self::LATER, wp_slash( $later ) );
 			self::plan( self::TIDY, time() + HOUR_IN_SECONDS );
 		}
-		return $kept;
 	}
 
 	/**
@@ -1387,21 +2184,48 @@ class Stamp_My_Photos_Ondemand {
 	}
 
 	/**
-	 * WP-Cron: deletes old files whose time has come.
+	 * WP-Cron: deletes old files whose time has come, and moves clean ones.
 	 */
 	public static function tidy() {
 		global $wpdb;
-		$end  = time() + 20;
-		$next = 0;
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		foreach ( $wpdb->get_col( $wpdb->prepare( "SELECT DISTINCT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s", self::LATER ) ) as $id ) {
-			$times = array_column( self::file_list( (int) $id, self::LATER ), 0 );
-			if ( $times && min( $times ) <= time() && time() < $end && self::lock( (int) $id ) ) {
-				self::unlock( (int) $id );
-				$times = array_column( self::file_list( (int) $id, self::LATER ), 0 );
+		$end = time() + 20;
+		// If this run dies, there is another one.
+		self::plan( self::TIDY, time() + HOUR_IN_SECONDS );
+		$after = 0;
+		// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		// Clean files first: they are what must not stay in public.
+		do {
+			$ids = $wpdb->get_col( $wpdb->prepare( "SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND CAST( meta_value AS UNSIGNED ) <= %d AND post_id > %d ORDER BY post_id LIMIT 100", self::MOVE_AT, time(), $after ) );
+			foreach ( $ids as $after ) {
+				if ( time() >= $end ) {
+					$ids = array();
+					break;
+				}
+				self::move( (int) $after );
+				wp_cache_delete( (int) $after, 'post_meta' );
 			}
-			$next = $times ? min( $next ? $next : PHP_INT_MAX, min( $times ) ) : $next;
-		}
+		} while ( $ids );
+		$next = (int) $wpdb->get_var( $wpdb->prepare( "SELECT MIN( CAST( meta_value AS UNSIGNED ) ) FROM {$wpdb->postmeta} WHERE meta_key = %s", self::MOVE_AT ) );
+		// A few lists at a time: after a move of the whole Media Library there
+		// is one for each photo, too many for the memory of one request.
+		$after = 0;
+		do {
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT meta_id, post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_id > %d ORDER BY meta_id LIMIT 200", self::LATER, $after ) );
+			foreach ( $rows as $row ) {
+				$after = (int) $row->meta_id;
+				$id    = (int) $row->post_id;
+				$list  = maybe_unserialize( $row->meta_value );
+				$due   = is_array( $list ) ? array_column( $list, 0 ) : array();
+				if ( $due && min( $due ) <= time() && time() < $end && self::lock( $id ) ) {
+					self::unlock( $id );
+					$due = array_column( self::file_list( $id, self::LATER ), 0 );
+					wp_cache_delete( $id, 'post_meta' );
+				}
+				$next = $due ? min( $next ? $next : PHP_INT_MAX, min( $due ) ) : $next;
+			}
+		} while ( $rows );
+		// phpcs:enable
+		wp_unschedule_hook( self::TIDY );
 		if ( $next ) {
 			self::plan( self::TIDY, max( $next, time() + MINUTE_IN_SECONDS ) );
 		}
@@ -1436,12 +2260,23 @@ class Stamp_My_Photos_Ondemand {
 		// What core's "Restore original image" needs stays as well.
 		$keep = array_merge( self::current_files( $id ), array_values( self::core_backup_files( get_post_meta( $id, self::CORE_BACKUP, true ), (string) get_post_meta( $id, '_wp_attached_file', true ) ) ) );
 		if ( is_array( $backup ) && empty( $backup['deleted'] ) && ! empty( $backup['file'] ) ) {
-			$keep = array_merge( $keep, array_values( self::clean_set( $backup ) ) );
+			$keep = array_merge( $keep, array_values( self::places( $id, self::clean_set( $backup ) ) ) );
 		}
 		if ( $later ) {
 			// What something used before may be free by now.
 			$kept = self::file_list( $id, self::KEPT );
-			$left = array_values( array_unique( array_diff( array_merge( $left, $due, $due ? $kept : array() ), $keep ) ) );
+			// These were not deleted yet, so nobody else can have the names.
+			$again = $due ? array_diff( $again, $left ) : array();
+			$left  = array_values( array_unique( array_diff( array_merge( $left, $due, $due ? $kept : array() ), $keep ) ) );
+			if ( $due ) {
+				// The names were free, and another photo has them now.
+				$left = array_values( array_diff( $left, self::owned_elsewhere( $id, array_diff( $again, $kept ) ) ) );
+				$back = self::came_back( $id, array_intersect( $left, array_diff( $again, $kept ) ) );
+				$left = array_values( array_diff( $left, $back ) );
+				foreach ( $back ? $rest : array() as $n => $entry ) {
+					$rest[ $n ][1] = array_values( array_diff( $entry[1], $back ) );
+				}
+			}
 			$used = $left ? self::must_stay( $id, $left, $keep, array(), $left[0] ) : array();
 			$left = array_diff( $left, $used );
 			if ( $due ) {
@@ -1454,16 +2289,104 @@ class Stamp_My_Photos_Ondemand {
 				self::save_later( $id, $rest );
 			}
 		}
-		$keep  = array_merge( $keep, self::file_list( $id, self::KEPT ) );
-		$stuck = self::delete_set( $left, array_merge( $keep, self::owned_elsewhere( $id, $left ) ) );
+		$keep = array_merge( $keep, self::file_list( $id, self::KEPT ), self::owned_elsewhere( $id, $left ) );
+		self::drop_sideloaded( $id, array_diff( $left, $keep ) );
+		$stuck = self::delete_set( $left, $keep );
 		self::save_file_list( $id, self::LEFT, $stuck );
 		if ( $stuck && ! $later ) {
+			$names = self::names( $stuck );
 			Stamp_My_Photos_Log::add(
 				/* translators: %s: list of files. */
-				sprintf( __( 'These files could not be deleted: %s. It is tried again when you open the image in the Media Library.', 'stamp-my-photos' ), implode( ', ', array_map( 'wp_basename', $stuck ) ) ),
-				$stuck[0]
+				sprintf( __( 'These files could not be deleted: %s. It is tried again when you open the image in the Media Library.', 'stamp-my-photos' ), '' !== $names ? $names : __( 'clean copies in the private folder', 'stamp-my-photos' ) ),
+				(string) get_post_meta( $id, '_wp_attached_file', true )
 			);
 		}
+	}
+
+	/**
+	 * Files that turned up at an address where a file of this image was moved
+	 * or deleted, and that are not simply written again by an optimiser.
+	 *
+	 * Someone put another picture there, for an e-mail that shows the address.
+	 * Or the uploads folder came back from a backup, without the private one:
+	 * then it is the only clean copy.
+	 *
+	 * @param int      $id    Attachment ID.
+	 * @param string[] $files Files that are there again (relative).
+	 * @return string[] Those that must be left alone (relative).
+	 */
+	private static function came_back( $id, array $files ) {
+		$moved   = get_post_meta( $id, self::MOVED, true );
+		$moved   = is_array( $moved ) && isset( $moved['files'] ) ? $moved : array( 'files' => array() );
+		$private = self::private_files( $id );
+		$stamped = null;
+		$leave   = array();
+		$clean   = array();
+		foreach ( $files as $rel ) {
+			// Stamped names, and those that only an optimiser gives.
+			if ( preg_match( '/-wm[0-9a-f]{6}|[.-](?:jpe?g|png)\.(?:webp|avif)$/i', wp_basename( $rel ) ) ) {
+				continue;
+			}
+			$path = self::upload_path( $rel );
+			if ( '' === $path ) {
+				$leave[] = $rel;
+				continue;
+			}
+			if ( null === $stamped ) {
+				$stamped = array();
+				foreach ( array_filter( self::current_files( $id ), array( __CLASS__, 'is_there' ) ) as $own ) {
+					$stamped[] = md5_file( self::upload_path( $own ) );
+				}
+			}
+			$sum = md5_file( $path );
+			if ( in_array( $sum, $stamped, true ) || Stamp_My_Photos_Jpeg::has_marker( $path ) ) {
+				// The owner put the stamped photo there.
+				$leave[] = $rel;
+			} elseif ( isset( $moved['files'][ $rel ] ) && ! isset( $private[ $rel ] ) ) {
+				// Without the private file: the folder came back from a backup.
+				$clean[] = $rel;
+			} else {
+				$like = isset( $private[ $rel ] ) ? self::upload_path( $private[ $rel ] ) : (string) get_attached_file( $id, true );
+				$same = is_file( $like ) ? ( md5_file( $like ) === $sum ? true : Stamp_My_Photos_Stamper::shows( $path, $like ) ) : false;
+				// A HEIC cannot be compared, and is no picture for an e-mail.
+				if ( ! $same && ( null !== $same || ! preg_match( '/\.(?:heic|heif)$/i', $rel ) ) ) {
+					$leave[] = $rel;
+				}
+			}
+		}
+		if ( $clean ) {
+			$moved['stay'] = array_values( array_unique( array_merge( isset( $moved['stay'] ) ? (array) $moved['stay'] : array(), $clean ) ) );
+			self::store( $id, self::MOVED, $moved );
+			update_post_meta( $id, self::MOVE_AT, time() + DAY_IN_SECONDS );
+			self::plan( self::TIDY, time() + DAY_IN_SECONDS );
+		}
+		if ( $leave ) {
+			Stamp_My_Photos_Log::add(
+				/* translators: %s: list of files. */
+				sprintf( __( 'Another picture is now at an old address of this photo, and was left there: %s', 'stamp-my-photos' ), self::names( $leave ) ),
+				(string) get_post_meta( $id, '_wp_attached_file', true )
+			);
+		}
+		return array_merge( $leave, $clean );
+	}
+
+	/**
+	 * Clean files are back in place, or never went: no second look at whether
+	 * they are gone.
+	 *
+	 * @param int      $id    Attachment ID.
+	 * @param string[] $clean Files (relative).
+	 */
+	private static function not_gone( $id, array $clean ) {
+		self::save_later(
+			$id,
+			array_filter(
+				self::file_list( $id, self::LATER ),
+				static function ( $entry ) use ( $clean ) {
+					return empty( $entry[2] ) || ! array_intersect( $entry[1], $clean );
+				}
+			)
+		);
 	}
 
 	/**
@@ -1520,9 +2443,10 @@ class Stamp_My_Photos_Ondemand {
 	 *
 	 * @param int   $id     Attachment ID.
 	 * @param array $record Record.
+	 * @return bool Whether the database has it.
 	 */
 	private static function save_record( $id, array $record ) {
-		update_post_meta( $id, self::BACKUP, wp_slash( $record ) );
+		return self::store( $id, self::BACKUP, $record );
 	}
 
 	/**
@@ -1534,10 +2458,13 @@ class Stamp_My_Photos_Ondemand {
 	 * @param array    $now   Files the image uses after the run (relative).
 	 * @param int[]    $posts Posts this run changed.
 	 * @param string   $name  File name for the log.
+	 * @param string[] $known For files that are to be moved, not deleted: those
+	 *                        that had to stay the last time.
 	 * @return string[]
 	 */
-	private static function must_stay( $id, array $files, array $now, array $posts, $name ) {
-		$files = array_merge( $files, self::copies_of( $files ) );
+	private static function must_stay( $id, array $files, array $now, array $posts, $name, $known = null ) {
+		$files = array_merge( $files, self::own_copies( $id, $files ) );
+		$name  = self::names( array( $name ) );
 		foreach ( $posts as $post_id ) {
 			if ( self::being_edited( $post_id ) ) {
 				// Opened while it was being changed: that editor may hold the
@@ -1549,17 +2476,24 @@ class Stamp_My_Photos_Ondemand {
 		self::$unsure = false;
 		$kept         = array_merge( self::in_use( $id, $files ), self::owned_elsewhere( $id, $files ) );
 		$kept         = array_values( array_diff( array_unique( $kept ), $now ) );
-		$new          = implode( ', ', array_map( 'wp_basename', array_diff( $kept, self::file_list( $id, self::KEPT ) ) ) );
-		if ( '' !== $new ) {
-			Stamp_My_Photos_Log::add(
-				self::$unsure
-					/* translators: %s: list of files. */
-					? sprintf( __( 'Not deleted, because the search for places that still use them could not be finished: %s', 'stamp-my-photos' ), $new )
-					/* translators: %s: list of files. */
-					: sprintf( __( 'Not deleted, because something else on this site still uses them: %s', 'stamp-my-photos' ), $new ),
-				$name
-			);
+		$new          = self::names( array_diff( $kept, null === $known ? self::file_list( $id, self::KEPT ) : $known ) );
+		if ( '' === $new ) {
+			return $kept;
 		}
+		if ( null !== $known ) {
+			$text = self::$unsure
+				/* translators: %s: list of files. */
+				? __( 'These clean files stayed at their old addresses, because the search for places that still use them could not be finished: %s', 'stamp-my-photos' )
+				/* translators: %s: list of files. */
+				: __( 'These clean files stayed at their old addresses, because something else on this site still used them: %s', 'stamp-my-photos' );
+		} else {
+			$text = self::$unsure
+				/* translators: %s: list of files. */
+				? __( 'Not deleted, because the search for places that still use them could not be finished: %s', 'stamp-my-photos' )
+				/* translators: %s: list of files. */
+				: __( 'Not deleted, because something else on this site still uses them: %s', 'stamp-my-photos' );
+		}
+		Stamp_My_Photos_Log::add( sprintf( $text, $new ), $name );
 		return $kept;
 	}
 
@@ -1690,16 +2624,23 @@ class Stamp_My_Photos_Ondemand {
 		}
 		$uploads = wp_get_upload_dir();
 		$old_set = self::file_set( $backup['meta'], $backup['file'], ! empty( $backup['edited'] ) );
-		if ( ! file_exists( path_join( $uploads['basedir'], $old_set['full'] ) ) ) {
+		$places  = self::places( $id, $old_set );
+		$lost    = ! $resume && self::lost_files( $id );
+		if ( $lost ? '' === self::clean_source( $id, $meta, $backup ) : ! file_exists( path_join( $uploads['basedir'], $places['full'] ) ) ) {
 			return new WP_Error( 'stamp_my_photos_no_backup', __( 'The clean files are missing, so the watermark cannot be removed.', 'stamp-my-photos' ) );
+		}
+		if ( $lost || ( ! $resume && self::names_taken( $id ) ) ) {
+			// Another photo has one of the old names now, or some of the clean
+			// files are gone from the private folder: make new files.
+			return self::again_locked( $id, false, $sure, $bulk );
 		}
 		$cur_rel = (string) get_post_meta( $id, '_wp_attached_file', true );
 		if ( ! $resume ) {
 			if ( self::is_edited( $id, $cur_rel ) && ( empty( $backup['stamped'] ) || $backup['stamped'] !== $cur_rel ) ) {
 				return self::edited_since();
 			}
-			$clean = isset( $old_set['original'] ) ? path_join( $uploads['basedir'], $old_set['original'] ) : '';
-			$may   = self::may_redo( $id, is_file( $clean ) ? $clean : path_join( $uploads['basedir'], $old_set['full'] ), $meta, $sure, $bulk );
+			$clean = isset( $places['original'] ) ? path_join( $uploads['basedir'], $places['original'] ) : '';
+			$may   = self::may_redo( $id, is_file( $clean ) ? $clean : path_join( $uploads['basedir'], $places['full'] ), $meta, $sure, $bulk );
 			if ( is_wp_error( $may ) ) {
 				return $may;
 			}
@@ -1729,10 +2670,18 @@ class Stamp_My_Photos_Ondemand {
 			return $busy;
 		}
 
+		$private = (bool) self::private_files( $id );
+		if ( ! self::put_back( $id ) ) {
+			self::move_locked( $id );
+			return new WP_Error( 'stamp_my_photos_write', __( 'The clean files could not be put back, so nothing was changed.', 'stamp-my-photos' ) );
+		}
 		$content = self::restore_posts( $id, self::find_posts( $swap ), $swap, $old_set, $backup );
 		if ( is_wp_error( $content ) ) {
 			// Nothing else changed yet: posts already done use the clean files,
 			// which are still there, and running Remove again finishes the rest.
+			if ( $private ) {
+				self::move_locked( $id );
+			}
 			return $content;
 		}
 		self::swap_revisions( $swap, self::url_map( $swap, $old_set ) );
@@ -1743,10 +2692,17 @@ class Stamp_My_Photos_Ondemand {
 				'set'   => $cur_set,
 				'extra' => $extra,
 			);
-			self::save_record( $id, $backup );
+			if ( ! self::save_record( $id, $backup ) ) {
+				if ( $private ) {
+					self::move_locked( $id );
+				}
+				return self::unfinished();
+			}
 		}
-		update_post_meta( $id, '_wp_attached_file', $backup['file'] );
-		wp_update_attachment_metadata( $id, $backup['meta'] );
+		// The record stays until all of this is stored: Remove can go on from here.
+		if ( ! self::store( $id, '_wp_attached_file', $backup['file'] ) || ! self::store_metadata( $id, $backup['meta'] ) ) {
+			return self::unfinished();
+		}
 		if ( ! empty( $backup['core_backup'] ) && is_array( $backup['core_backup'] ) ) {
 			update_post_meta( $id, self::CORE_BACKUP, $backup['core_backup'] );
 		} else {
@@ -1756,9 +2712,14 @@ class Stamp_My_Photos_Ondemand {
 		// All of them: SEO plugins read the image's address when a post is
 		// saved, and the posts above were saved before it changed.
 		self::refresh_posts( $id );
-		self::let_go( $id, $swap, array_values( self::clean_set( $backup ) ), $content['ids'], self::wait() );
-		delete_post_meta( $id, self::META );
-		delete_post_meta( $id, self::BACKUP );
+		$clean = array_values( self::clean_set( $backup ) );
+		self::not_gone( $id, $clean );
+		self::let_go( $id, $swap, $clean, $content['ids'], self::wait() );
+		if ( ! self::store( $id, self::META ) || ! self::store( $id, self::BACKUP ) ) {
+			return self::unfinished();
+		}
+		delete_post_meta( $id, self::MOVE_AT );
+		delete_post_meta( $id, self::MOVED );
 		self::finish_deleting( $id );
 		self::changed();
 
@@ -1808,7 +2769,7 @@ class Stamp_My_Photos_Ondemand {
 	 *
 	 * Core can write a size file before it records it in the metadata. Those
 	 * are the names core makes from the "-wm" file: itself, its "-scaled" or
-	 * "-rotated" copy and "-WxH" sizes. Nothing looser: a later upload of a
+	 * "-rotated" copy and "-WxH" sizes, and those of copy_originals(). Nothing looser: a later upload of a
 	 * file with this name is called "<name>-1.jpg".
 	 *
 	 * @param string $new_file File this plugin wrote (relative).
@@ -1822,7 +2783,7 @@ class Stamp_My_Photos_Ondemand {
 		$uploads = wp_get_upload_dir();
 		$dir     = self::dir_of( $new_file );
 		$names   = @scandir( path_join( $uploads['basedir'], untrailingslashit( $dir ) ) ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged
-		$pattern = '/^' . preg_quote( $stem, '/' ) . '(?:-scaled|-rotated)?(?:-[0-9]+x[0-9]+)?\.[a-z0-9]+$/i';
+		$pattern = '/^' . preg_quote( $stem, '/' ) . '(?:-scaled|-rotated|-original[0-9]*|-e[0-9]{13})*(?:-[0-9]+x[0-9]+)?\.[a-z0-9]+$/i';
 		$out     = array();
 		foreach ( is_array( $names ) ? $names : array() as $name ) {
 			if ( preg_match( $pattern, $name ) ) {
@@ -1865,11 +2826,16 @@ class Stamp_My_Photos_Ondemand {
 		$cur_meta = get_post_meta( $id, '_wp_attachment_metadata', true );
 		$cur_set  = self::file_set( is_array( $cur_meta ) ? $cur_meta : array(), $cur_rel );
 		$leftover = array();
+		$edits    = false; // Whether someone edited the unfinished image since.
+		// Whether the run got as far as the attachment. If not, someone may have
+		// cropped or replaced the photo since, and that stays.
+		$touched = empty( $backup['new_file'] );
 		if ( ! empty( $backup['new_file'] ) ) {
 			$leftover = self::made_files( $backup['new_file'] );
 			// The run may have died before the attachment got its new sizes: the
 			// files it had before are not this run's.
 			$stem    = pathinfo( $backup['new_file'], PATHINFO_FILENAME );
+			$touched = (bool) preg_grep( '/^' . preg_quote( $stem, '/' ) . '/', array_map( 'wp_basename', array_merge( array( $cur_rel ), array_values( $cur_set ) ) ) );
 			$cur_set = array_filter(
 				$cur_set,
 				static function ( $rel ) use ( $stem ) {
@@ -1880,6 +2846,18 @@ class Stamp_My_Photos_Ondemand {
 			// would send links to the original to the "-scaled" copy.
 			if ( ! in_array( $backup['new_file'], $cur_set, true ) ) {
 				$cur_set['new'] = $backup['new_file'];
+			}
+			// Core's list has the sizes from before the edit, and posts still show them.
+			foreach ( self::pre_edit_set( array(), $cur_rel, get_post_meta( $id, self::CORE_BACKUP, true ), array_diff_key( $cur_set, array( 'new' => 1 ) ) ) as $key => $rel ) {
+				if ( 0 === strpos( wp_basename( $rel ), $stem ) ) {
+					$role            = self::pre_edit_role( $key );
+					$cur_set[ $key ] = $rel;
+					$old_set[ $key ] = isset( $old_set[ $role ] ) ? $old_set[ $role ] : $old_set['full'];
+					$edits           = true;
+				}
+			}
+			if ( $edits && in_array( $backup['new_file'], array_diff_key( $cur_set, array( 'new' => 1 ) ), true ) ) {
+				unset( $cur_set['new'] );
 			}
 		}
 
@@ -1907,14 +2885,22 @@ class Stamp_My_Photos_Ondemand {
 			$counts['urls']  += $left['urls'];
 		}
 
-		if ( $cur_rel !== $backup['file'] || $cur_meta !== $old_meta ) {
-			update_post_meta( $id, '_wp_attached_file', $backup['file'] );
-			wp_update_attachment_metadata( $id, $old_meta );
+		if ( $touched && ( $cur_rel !== $backup['file'] || $cur_meta !== $old_meta ) ) {
+			if ( ! self::store( $id, '_wp_attached_file', $backup['file'] ) || ! self::store_metadata( $id, $old_meta ) ) {
+				return self::unfinished();
+			}
+		}
+		if ( $edits ) {
+			delete_post_meta( $id, self::CORE_BACKUP );
 		}
 		if ( ! empty( $backup['core_backup'] ) && is_array( $backup['core_backup'] ) && ! get_post_meta( $id, self::CORE_BACKUP, true ) ) {
 			update_post_meta( $id, self::CORE_BACKUP, $backup['core_backup'] );
 		}
-		$gone = array_merge( array_values( $cur_set ), $leftover );
+		$gone  = array_merge( array_values( $cur_set ), $leftover );
+		$first = self::core_backup_files( get_post_meta( $id, self::CORE_BACKUP, true ), $backup['file'] );
+		if ( isset( $first['core:full-orig'] ) && in_array( $first['core:full-orig'], $leftover, true ) ) {
+			delete_post_meta( $id, self::CORE_BACKUP );
+		}
 		self::delete_set( $gone, array_merge( array_values( self::clean_set( $backup ) ), self::owned_elsewhere( $id, $gone ) ) );
 		// An image that had a mark before the run has it again.
 		if ( ! empty( $backup['mark'] ) ) {
@@ -1923,6 +2909,7 @@ class Stamp_My_Photos_Ondemand {
 			delete_post_meta( $id, self::META );
 		}
 		delete_post_meta( $id, self::LEFT );
+		self::not_gone( $id, array_values( self::clean_set( $backup ) ) );
 		if ( ! empty( $backup['previous'] ) ) {
 			self::save_record( $id, $backup['previous'] );
 		} else {
@@ -2078,15 +3065,67 @@ class Stamp_My_Photos_Ondemand {
 				// This name can also be that of another picture.
 				$copy = "$dir{$name['filename']}.$type";
 				if ( $type !== $ext && is_file( path_join( $uploads['basedir'], $copy ) ) && is_file( $path ) ) {
-					$one = wp_getimagesize( $path );
-					$two = wp_getimagesize( path_join( $uploads['basedir'], $copy ) );
-					if ( $one && $two && $one[0] === $two[0] && $one[1] === $two[1] ) {
+					$one  = wp_getimagesize( $path );
+					$two  = wp_getimagesize( path_join( $uploads['basedir'], $copy ) );
+					$size = $two ? array( $two[0], $two[1] ) : array();
+					// A copy of a photo that the camera held upright may be turned already.
+					$fits = $one && ( array( $one[0], $one[1] ) === $size || ( array( $one[1], $one[0] ) === $size && Stamp_My_Photos_Jpeg::orientation( $path ) > 4 ) );
+					if ( $fits && self::same_picture( $copy, $rel ) ) {
 						$out[] = $copy;
 					}
 				}
 			}
 		}
 		return array_values( array_diff( array_unique( $out ), $rels ) );
+	}
+
+	/**
+	 * Whether two files of the same size show the same picture.
+	 *
+	 * @param string $one File (relative).
+	 * @param string $two File (relative).
+	 * @return bool Also true when one of them cannot be read, such as an AVIF.
+	 */
+	private static function same_picture( $one, $two ) {
+		$paths = array( self::upload_path( $one ), self::upload_path( $two ) );
+		$key   = md5( implode( '|', $paths ) . '|' . implode( '|', array_map( 'filemtime', $paths ) ) . '|' . implode( '|', array_map( 'filesize', $paths ) ) );
+		if ( ! isset( self::$compared[ $key ] ) ) {
+			self::$compared[ $key ] = false !== Stamp_My_Photos_Stamper::shows( ...$paths );
+		}
+		return self::$compared[ $key ];
+	}
+
+	/**
+	 * The copies of copies_of() that are not another attachment's: "photo.webp"
+	 * next to "photo.jpg" can be a photo of its own.
+	 *
+	 * @param int      $id   Attachment ID.
+	 * @param string[] $rels Files (relative).
+	 * @return string[]
+	 */
+	private static function own_copies( $id, array $rels ) {
+		$copies = self::copies_of( $rels );
+		return array_values( array_diff( $copies, self::owned_elsewhere( $id, $copies ) ) );
+	}
+
+	/**
+	 * The path of a file that may be deleted or renamed: only inside this
+	 * site's uploads folder, so no "..", no absolute paths, and not the folders
+	 * of a network's other sites.
+	 *
+	 * @param string $rel File (relative).
+	 * @return string Path, or '' when it is not one of those.
+	 */
+	private static function upload_path( $rel ) {
+		if ( '' === $rel || ( is_multisite() && is_main_site() && 0 === stripos( $rel, 'sites/' ) ) ) {
+			return '';
+		}
+		if ( preg_match( '#(^|[\\\\/])\.\.?([\\\\/]|$)#', $rel ) || '/' === $rel[0] || '\\' === $rel[0] || preg_match( '#^[a-zA-Z]:#', $rel ) ) {
+			return '';
+		}
+		$uploads = wp_get_upload_dir();
+		$path    = wp_normalize_path( path_join( $uploads['basedir'], $rel ) );
+		return 0 === strpos( $path, trailingslashit( wp_normalize_path( $uploads['basedir'] ) ) ) ? $path : '';
 	}
 
 	/**
@@ -2099,22 +3138,12 @@ class Stamp_My_Photos_Ondemand {
 	 */
 	private static function delete_set( array $set, array $keep ) {
 		$uploads = wp_get_upload_dir();
-		$base    = trailingslashit( wp_normalize_path( $uploads['basedir'] ) );
 		$paths   = array();
 		foreach ( array_diff( array_unique( array_map( 'strval', $set ) ), $keep, array( '' ) ) as $rel ) {
-			// Only ever delete inside this site's uploads folder: no "..", no
-			// absolute paths, and not the folders of a network's other sites.
-			if ( is_multisite() && is_main_site() && 0 === stripos( $rel, 'sites/' ) ) {
-				continue;
+			$path = self::upload_path( $rel );
+			if ( '' !== $path ) {
+				$paths[ $path ] = $rel;
 			}
-			if ( preg_match( '#(^|[\\\\/])\.\.?([\\\\/]|$)#', $rel ) || '/' === $rel[0] || '\\' === $rel[0] || preg_match( '#^[a-zA-Z]:#', $rel ) ) {
-				continue;
-			}
-			$path = wp_normalize_path( path_join( $uploads['basedir'], $rel ) );
-			if ( 0 !== strpos( $path, $base ) ) {
-				continue;
-			}
-			$paths[ $path ] = $rel;
 		}
 		// Someone may have uploaded a photo with such a name.
 		$copies = self::copies_of( array_values( $paths ) );
@@ -2146,41 +3175,85 @@ class Stamp_My_Photos_Ondemand {
 	}
 
 	/**
-	 * The ways a file's address is written in post content: plain, with
-	 * slashes escaped (JSON block attributes), and with the file name
-	 * percent-encoded (non-ASCII names), in both forms.
+	 * The ways a file name is written in an address. A normal upload gets a
+	 * name of plain letters, and for that there is only one. Files that came in
+	 * another way, with FTP or a site move, can be called "Tom & Ann (1).jpg",
+	 * and WordPress writes that differently from place to place.
+	 *
+	 * @param string $name File name, or the start of one.
+	 * @return string[] Always the same number for a name that is not plain, and
+	 *                  in the same order: as it is, percent-encoded, the rest.
+	 */
+	private static function spellings( $name ) {
+		if ( preg_match( '/^[A-Za-z0-9_.-]*$/D', $name ) && false === strpos( $name, '--' ) ) {
+			return array( $name );
+		}
+		$code = rawurlencode( $name );
+		$out  = array( $name, $code );
+		// As it is; with only the spaces encoded, or brackets too, as esc_url()
+		// does it; and as encodeURI() in the block editor does it.
+		$bases = array(
+			$name,
+			str_replace( ' ', '%20', $name ),
+			str_replace( array( ' ', '[', ']' ), array( '%20', '%5B', '%5D' ), $name ),
+			str_replace( array( '%21', '%24', '%26', '%27', '%28', '%29', '%2A', '%2B', '%2C', '%3A', '%3B', '%3D', '%40' ), array( '!', '$', '&', "'", '(', ')', '*', '+', ',', ':', ';', '=', '@' ), $code ),
+		);
+		foreach ( $bases as $base ) {
+			// In HTML, by WordPress's own functions and by its filter for posts of
+			// people who may not write any HTML.
+			$html = array( $base, str_replace( '&', '&amp;', $base ) );
+			foreach ( array( '&#039;', '&#39;', '&apos;' ) as $quote ) {
+				$html[] = str_replace( array( '&', "'" ), array( '&amp;', $quote ), $base );
+				$html[] = str_replace( array( '&', "'" ), array( '&#038;', $quote ), $base );
+			}
+			foreach ( $html as $form ) {
+				$out[] = $form;
+				// In the attributes of a block.
+				$out[] = str_replace( array( '--', '&' ), array( '\\u002d\\u002d', '\\u0026' ), $form );
+			}
+		}
+		$out[] = trim( (string) wp_json_encode( $name ), '"' );
+		return $out;
+	}
+
+	/**
+	 * The ways a file's address is written in post content: with each spelling
+	 * of its name, plain and with slashes escaped (JSON).
 	 *
 	 * @param string $rel Relative file path.
-	 * @return string[]
+	 * @return string[] In pairs: plain, escaped. The second pair, if there is
+	 *                  one, is percent-encoded and safe everywhere.
 	 */
 	private static function forms( $rel ) {
-		$path  = self::url_prefix() . $rel;
-		$forms = array( $path, str_replace( '/', '\\/', $path ) );
-		$enc   = self::url_prefix() . self::dir_of( $rel ) . rawurlencode( wp_basename( $rel ) );
-		if ( $enc !== $path ) {
-			$forms[] = $enc;
-			$forms[] = str_replace( '/', '\\/', $enc );
+		$folder = self::url_prefix() . self::dir_of( $rel );
+		$forms  = array();
+		foreach ( self::spellings( wp_basename( $rel ) ) as $name ) {
+			$forms[] = $folder . $name;
+			$forms[] = str_replace( '/', '\\/', $folder ) . $name;
 		}
 		return $forms;
 	}
 
 	/**
-	 * Whether a file name has no character that could end an HTML attribute
-	 * or start a tag.
+	 * Whether an address has no character that could end an HTML attribute or
+	 * start a tag.
 	 *
-	 * @param string $rel File (relative).
+	 * @param string $form Address from forms().
 	 * @return bool
 	 */
-	private static function is_plain( $rel ) {
-		return ! preg_match( '/[<>"\'`\\\\\x00-\x1f]/', (string) $rel );
+	private static function is_plain( $form ) {
+		// "\/" and "\u0026" are JSON.
+		$form = preg_replace( '~\\\\(?:/|u[0-9a-f]{4})~i', '', (string) $form );
+		return ! preg_match( '/[<>"\'`\\\\\x00-\x1f]/', $form );
 	}
 
 	/**
 	 * Address replacements from one file set to another, role by role. A
 	 * role the target lacks maps to the target's full file, unless another
 	 * role with the same file has its own target. A target whose name could
-	 * break out of an HTML attribute is left out: posts are saved without the
-	 * usual HTML filter, see save_content().
+	 * break out of an HTML attribute is percent-encoded, or left out if its
+	 * folder could: posts are saved without the usual HTML filter, see
+	 * save_content().
 	 *
 	 * @param array $from Files (relative), by role.
 	 * @param array $to   Files (relative), by role.
@@ -2189,15 +3262,15 @@ class Stamp_My_Photos_Ondemand {
 	private static function url_map( array $from, array $to ) {
 		$map = array();
 		foreach ( array_intersect_key( $from, $to ) + $from as $role => $rel ) {
-			$goal = (string) ( isset( $to[ $role ] ) ? $to[ $role ] : $to['full'] );
-			if ( ! self::is_plain( $goal ) ) {
-				continue;
-			}
 			$old = self::forms( $rel );
-			$new = self::forms( $goal );
+			$new = self::forms( (string) ( isset( $to[ $role ] ) ? $to[ $role ] : $to['full'] ) );
 			foreach ( $old as $i => $form ) {
-				if ( ! isset( $map[ $form ] ) ) {
-					$map[ $form ] = isset( $new[ $i ] ) ? $new[ $i ] : $new[ $i % 2 ];
+				// Spelled the same way, if both names have special letters.
+				// Else percent-encoded, or the only way there is.
+				foreach ( array( count( $old ) === count( $new ) ? $i : -1, 2 + $i % 2, $i % 2 ) as $n ) {
+					if ( ! isset( $map[ $form ] ) && isset( $new[ $n ] ) && self::is_plain( $new[ $n ] ) ) {
+						$map[ $form ] = $new[ $n ];
+					}
 				}
 			}
 		}
@@ -2207,6 +3280,39 @@ class Stamp_My_Photos_Ondemand {
 			}
 		}
 		return $map;
+	}
+
+	/**
+	 * Writes an address the way its place in a text needs it. In the comment of
+	 * a block, "--" and "&" are JSON code, and in HTML they are not. An address
+	 * goes back as it was, but the post may have been rearranged since.
+	 *
+	 * @param string $address New address.
+	 * @param string $form    Address that it takes the place of.
+	 * @param string $text    Text.
+	 * @param int    $at      Offset of the old address in the text.
+	 * @return string
+	 */
+	private static function fit( $address, $form, $text, $at ) {
+		$code = (bool) preg_match( '/\\\\u[0-9a-f]{4}/i', $address );
+		if ( ! $code && ! preg_match( '/&(?:amp|apos|#0?3[89]);/', $address ) ) {
+			return $address;
+		}
+		$open = strrpos( substr( $text, 0, $at ), '<!-- wp:' );
+		$json = false !== $open && false === strpos( substr( $text, $open, $at - $open ), '-->' );
+		if ( $code ? $json || false !== strpos( $form, '\\' ) : ! $json ) {
+			return $address;
+		}
+		$plain = (string) preg_replace_callback(
+			'/(?:\\\\u[0-9a-f]{4})+/i',
+			static function ( $hit ) {
+				return (string) json_decode( '"' . $hit[0] . '"' );
+			},
+			$address
+		);
+		$plain = html_entity_decode( $plain, ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		// Encoded like this, they are right everywhere.
+		return str_replace( array( '&', "'", '"', '<', '>', '`' ), array( '%26', '%27', '%22', '%3C', '%3E', '%60' ), $plain );
 	}
 
 	/**
@@ -2333,7 +3439,7 @@ class Stamp_My_Photos_Ondemand {
 			if ( $start < $at ) {
 				continue;
 			}
-			$new    = self::nth_address( $map[ $form ], $nth[ $form ], $count[ $form ] );
+			$new    = self::fit( self::nth_address( $map[ $form ], $nth[ $form ], $count[ $form ] ), $form, $text, $start );
 			$out   .= substr( $text, $at, $start - $at ) . $new;
 			$at     = $start + strlen( $form );
 			$hits[] = array( $form, $new );
@@ -2378,13 +3484,22 @@ class Stamp_My_Photos_Ondemand {
 		$stems  = array();
 		foreach ( $set as $rel ) {
 			$stem = preg_replace( '/-[0-9]+x[0-9]+$/', '', pathinfo( (string) $rel, PATHINFO_FILENAME ) );
+			// Before a size, "photo-" has two hyphens, and blocks write those as code.
+			$stem = '' === rtrim( $stem, '-' ) ? $stem : rtrim( $stem, '-' );
 			if ( '' === $stem ) {
 				continue;
 			}
-			foreach ( array( $stem, rawurlencode( $stem ) ) as $name ) {
-				$path    = ( '' === $prefix ? '/' : $prefix ) . self::dir_of( $rel ) . $name;
-				$stems[] = $path;
-				$stems[] = str_replace( '/', '\\/', $path );
+			$folder = ( '' === $prefix ? '/' : $prefix ) . self::dir_of( $rel );
+			$names  = array_map( array( $wpdb, 'esc_like' ), array_unique( self::spellings( $stem ) ) );
+			$parts  = self::plain_parts( $stem );
+			if ( count( $names ) > 6 && strlen( implode( '', $parts ) ) > 4 ) {
+				// Each spelling is one more look at every post. With anything in the
+				// place of special letters, one is enough: locate() looks closer.
+				$names = array( implode( '%', array_map( array( $wpdb, 'esc_like' ), $parts ) ) );
+			}
+			foreach ( $names as $name ) {
+				$stems[] = $wpdb->esc_like( $folder ) . $name;
+				$stems[] = $wpdb->esc_like( str_replace( '/', '\\/', $folder ) ) . $name;
 			}
 		}
 		$stems = array_values( array_unique( $stems ) );
@@ -2408,7 +3523,7 @@ class Stamp_My_Photos_Ondemand {
 		}
 		$args = array();
 		foreach ( $short as $stem ) {
-			$args[] = '%' . $wpdb->esc_like( $stem ) . '%';
+			$args[] = '%' . $stem . '%';
 		}
 		return array( implode( ' OR ', array_fill( 0, count( $args ), 'post_content LIKE %s' ) ), $args );
 	}
@@ -2429,17 +3544,29 @@ class Stamp_My_Photos_Ondemand {
 	 */
 	private static function in_use( $id, array $rels ) {
 		global $wpdb;
-		$rels   = array_values( array_unique( array_filter( array_map( 'strval', $rels ) ) ) );
-		$own    = array( '_wp_attached_file', '_wp_attachment_metadata', self::CORE_BACKUP, self::META, self::BACKUP, self::LEFT, self::KEPT, self::LATER, Stamp_My_Photos_Clean::META );
-		$own    = "'" . implode( "','", $own ) . "'";
-		$id     = (int) $id;
+		$rels = array_values( array_unique( array_filter( array_map( 'strval', $rels ) ) ) );
+		$own  = array( '_wp_attached_file', '_wp_attachment_metadata', self::SIDELOADED, self::CORE_BACKUP, self::META, self::BACKUP, self::LEFT, self::KEPT, self::LATER, self::MOVED, Stamp_My_Photos_Clean::META );
+		$own  = "'" . implode( "','", $own ) . "'";
+		$id   = (int) $id;
+		// What every visitor with an account can fill in must not keep a clean
+		// file in public. It only counts for people who write on this site.
+		$texts = array_merge( array( 'description', 'admin_color', 'locale' ), array_keys( wp_get_user_contact_methods() ) );
+		$texts = "'" . implode( "','", array_map( 'esc_sql', array_map( 'strval', $texts ) ) ) . "'";
+		$roles = array( "INSTR( meta_value, '\"edit_posts\"' ) > 0" );
+		foreach ( wp_roles()->roles as $role => $data ) {
+			if ( ! empty( $data['capabilities']['edit_posts'] ) || ! empty( $data['capabilities']['upload_files'] ) ) {
+				$roles[] = "INSTR( meta_value, '\"" . esc_sql( (string) $role ) . "\"' ) > 0";
+			}
+		}
+		$writes = "user_id IN ( SELECT user_id FROM {$wpdb->usermeta} WHERE meta_key REGEXP 'capabilities$' AND ( " . implode( ' OR ', $roles ) . ' ) )';
+		$anyone = "( meta_key IN ($texts) OR meta_key REGEXP '^(closedpostboxes|metaboxhidden|meta-box-order)_|(persisted_preferences|user-settings)$' )";
 		$places = array(
 			array( $wpdb->posts, 'ID', array( 'post_content', 'post_excerpt' ), "post_type NOT IN ('revision','attachment')" ),
 			array( "{$wpdb->postmeta} m LEFT JOIN {$wpdb->posts} p ON p.ID = m.post_id", 'm.meta_id', array( 'm.meta_value' ), "m.post_id <> $id AND m.meta_key NOT IN ($own) AND ( p.post_type IS NULL OR p.post_type <> 'revision' )" ),
 			array( $wpdb->options, 'option_id', array( 'option_value' ), "option_name NOT REGEXP '^(_transient_|_site_transient_|stamp_my_photos_)'" ),
 			array( $wpdb->termmeta, 'meta_id', array( 'meta_value' ), '1 = 1' ),
-			array( $wpdb->usermeta, 'umeta_id', array( 'meta_value' ), '1 = 1' ),
-			array( $wpdb->comments, 'comment_ID', array( 'comment_content' ), '1 = 1' ),
+			array( $wpdb->usermeta, 'umeta_id', array( 'meta_value' ), "meta_key NOT IN ('first_name','last_name','nickname','session_tokens') AND ( NOT $anyone OR $writes )" ),
+			array( $wpdb->comments, 'comment_ID', array( 'comment_content' ), "comment_approved = '1'" ),
 			array( $wpdb->commentmeta, 'meta_id', array( 'meta_value' ), '1 = 1' ),
 		);
 		$sites  = is_multisite() ? get_sites(
@@ -2472,7 +3599,30 @@ class Stamp_My_Photos_Ondemand {
 				return array_merge( $used, $rels );
 			}
 		}
-		return array_merge( $used, self::in_other_tables( $rels ) );
+		$used = array_merge( $used, self::in_other_tables( $rels ) );
+		$rels = array_diff( $rels, $used );
+		return $rels ? array_merge( $used, self::named_in( self::theme_text(), $rels ) ) : $used;
+	}
+
+	/**
+	 * The theme's own files that name something in the uploads folder: a header
+	 * photo in a stylesheet, one in a template, or the photos of a slider in a
+	 * script.
+	 *
+	 * @return string
+	 */
+	private static function theme_text() {
+		if ( null === self::$theme_text ) {
+			self::$theme_text = '';
+			$folder           = wp_basename( wp_get_upload_dir()['baseurl'] );
+			foreach ( (array) wp_get_theme()->get_files( array( 'css', 'less', 'scss', 'html', 'htm', 'php', 'twig', 'js', 'mjs', 'json', 'svg' ), -1, true ) as $file ) {
+				$text = (string) @file_get_contents( $file ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- a local file; one that cannot be read cannot be used either.
+				if ( false !== stripos( $text, $folder ) || false !== stripos( $text, 'uploads' ) ) {
+					self::$theme_text .= ' ' . $text;
+				}
+			}
+		}
+		return self::$theme_text;
 	}
 
 	/**
@@ -2495,6 +3645,7 @@ class Stamp_My_Photos_Ondemand {
 		}
 		foreach ( $tables as $table => $columns ) {
 			$forms = $likes;
+			$exact = false;
 			// A few rows at a time: some plugins keep a whole page in one.
 			for ( $from = 0; true; $from += 10 ) {
 				$rows = self::rows_like( $table, $columns, $forms, $from );
@@ -2503,6 +3654,13 @@ class Stamp_My_Photos_Ondemand {
 					// name with them can only be there as code.
 					$forms = preg_grep( '/[^\x00-\x7F]/', $forms, PREG_GREP_INVERT );
 					$rows  = self::rows_like( $table, $columns, $forms, $from );
+				}
+				if ( '' === $wpdb->last_error && $from >= 500 && ! $exact && self::name_likes( $rels, true ) !== $likes ) {
+					// "photo%1" for "photo (1)" is in too many of them.
+					$exact = true;
+					$forms = self::name_likes( $rels, true );
+					$from  = -10;
+					continue;
 				}
 				if ( '' !== $wpdb->last_error || $from >= 500 ) {
 					// It cannot be read, or not all of it. When in doubt, the files stay.
@@ -2618,7 +3776,20 @@ class Stamp_My_Photos_Ondemand {
 			$text
 		);
 		$text  = str_replace( '\\', '', (string) preg_replace( '/\\\\+[nrt]/', ' ', $text ) );
-		$texts = false === strpos( $text, '%' ) ? array( $text ) : array( $text, rawurldecode( $text ) );
+		$texts = array( $text );
+		// An ampersand as HTML writes it, once or twice.
+		if ( preg_match( '/&(?:#|[a-z]+;)/i', $text ) ) {
+			$texts[] = html_entity_decode( html_entity_decode( $text, ENT_QUOTES | ENT_HTML5, 'UTF-8' ), ENT_QUOTES | ENT_HTML5, 'UTF-8' );
+		}
+		foreach ( $texts as $form ) {
+			if ( false !== strpos( $form, '%' ) ) {
+				$texts[] = rawurldecode( $form );
+			}
+		}
+		// A space in the part of an address after "?".
+		if ( preg_grep( '/ /', $rels ) ) {
+			$texts[] = str_replace( '+', ' ', end( $texts ) );
+		}
 		$site  = is_multisite() && ! is_main_site() ? 'sites/' . get_current_blog_id() . '/' : '';
 		$named = array();
 		foreach ( $rels as $rel ) {
@@ -2682,12 +3853,24 @@ class Stamp_My_Photos_Ondemand {
 	}
 
 	/**
-	 * LIKE patterns that find every text with one of some file names in it.
+	 * The parts of a file name that are written the same everywhere.
 	 *
-	 * @param string[] $rels Files (relative).
+	 * @param string $stem File name without its extension.
 	 * @return string[]
 	 */
-	private static function name_likes( array $rels ) {
+	private static function plain_parts( $stem ) {
+		return (array) preg_split( '/(?:[^A-Za-z0-9_.-]|--)+/', $stem );
+	}
+
+	/**
+	 * LIKE patterns that find every text with one of some file names in it.
+	 *
+	 * @param string[] $rels  Files (relative).
+	 * @param bool     $exact Whether to look only for the known spellings of
+	 *                        special letters.
+	 * @return string[]
+	 */
+	private static function name_likes( array $rels, $exact = false ) {
 		global $wpdb;
 		$stems = array();
 		foreach ( $rels as $rel ) {
@@ -2695,10 +3878,21 @@ class Stamp_My_Photos_Ondemand {
 		}
 		$likes = array();
 		foreach ( array_unique( $stems ) as $stem ) {
-			// As it is, in an address and in JSON.
-			foreach ( array_unique( array( $stem, rawurlencode( $stem ), trim( (string) wp_json_encode( $stem ), '"' ) ) ) as $form ) {
-				$form = $wpdb->esc_like( $form );
-				foreach ( array( '.', '-' ) as $after ) {
+			$ends = array( '.', '-' );
+			if ( '-' === substr( $stem, -1 ) && '' !== rtrim( $stem, '-' ) ) {
+				// Before a size, "photo-" has two hyphens, and blocks write those as code.
+				$stem = rtrim( $stem, '-' );
+				$ends = array( '-', $wpdb->esc_like( '\\u002d' ), $wpdb->esc_like( '\\\\u002d' ) );
+			}
+			$forms = array_map( array( $wpdb, 'esc_like' ), array_unique( self::spellings( $stem ) ) );
+			// With anything in the place of special letters, if enough is left:
+			// that finds spellings nobody thought of. named_in() looks closer.
+			$parts = self::plain_parts( $stem );
+			if ( ! $exact && count( $forms ) > 1 && strlen( implode( '', $parts ) ) > 4 ) {
+				$forms = array( implode( '%', array_map( array( $wpdb, 'esc_like' ), $parts ) ) );
+			}
+			foreach ( $forms as $form ) {
+				foreach ( $ends as $after ) {
 					if ( strlen( $stem ) > 4 ) {
 						$likes[] = '%' . $form . $after . '%';
 						continue;
@@ -2727,17 +3921,21 @@ class Stamp_My_Photos_Ondemand {
 		if ( ! $rels ) {
 			return array();
 		}
-		$keys   = "'" . implode( "','", array( '_wp_attached_file', '_wp_attachment_metadata', self::CORE_BACKUP, self::BACKUP, self::KEPT ) ) . "'";
+		$keys   = "'" . implode( "','", array( '_wp_attached_file', '_wp_attachment_metadata', self::SIDELOADED, self::CORE_BACKUP, self::BACKUP, self::KEPT, self::MOVED ) ) . "'";
 		$place  = array( $wpdb->postmeta, 'meta_id', array( 'post_id', 'meta_value' ), 'post_id <> ' . (int) $id . " AND meta_key IN ($keys)" );
 		$theirs = array();
 		try {
 			foreach ( self::mentions( $place, $rels ) as $row ) {
 				$other = (int) $row['post_id'];
 				if ( ! isset( $theirs[ $other ] ) ) {
+					$file             = (string) get_post_meta( $other, '_wp_attached_file', true );
+					$backup           = get_post_meta( $other, self::BACKUP, true );
 					$theirs[ $other ] = array_merge(
 						self::current_files( $other ),
-						array_values( self::core_backup_files( get_post_meta( $other, self::CORE_BACKUP, true ), get_post_meta( $other, '_wp_attached_file', true ) ) ),
-						self::record_files( $other, false )
+						array_values( self::core_backup_files( get_post_meta( $other, self::CORE_BACKUP, true ), $file ) ),
+						self::record_files( $other, false ),
+						// Once it was stamped, its record says where these are.
+						is_array( $backup ) && isset( $backup['more'] ) ? array() : self::sideloaded( $other, $file )
 					);
 				}
 			}
@@ -2836,8 +4034,19 @@ class Stamp_My_Photos_Ondemand {
 		if ( ! current_user_can( 'read_post', $post_id ) ) {
 			return __( 'a post you cannot open', 'stamp-my-photos' );
 		}
-		$title = get_the_title( $post_id );
-		return '"' . ( '' !== $title ? $title : '#' . $post_id ) . '"';
+		return '"' . self::title( $post_id ) . '"';
+	}
+
+	/**
+	 * The title of a post as plain text, or its number.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return string
+	 */
+	private static function title( $post_id ) {
+		// Every place that shows a message escapes it.
+		$title = trim( html_entity_decode( wp_strip_all_tags( get_the_title( $post_id ) ), ENT_QUOTES, 'UTF-8' ) );
+		return '' !== $title ? $title : '#' . $post_id;
 	}
 
 	/**
@@ -2956,7 +4165,7 @@ class Stamp_My_Photos_Ondemand {
 		// whatever a record says.
 		$known = array();
 		foreach ( self::clean_set( $backup ) as $rel ) {
-			$known = array_merge( $known, self::is_plain( $rel ) ? self::forms( $rel ) : array() );
+			$known = array_merge( $known, array_filter( self::forms( $rel ), array( __CLASS__, 'is_plain' ) ) );
 		}
 		$out = array(
 			'posts' => 0,

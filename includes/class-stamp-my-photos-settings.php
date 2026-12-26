@@ -16,6 +16,11 @@ defined( 'ABSPATH' ) || exit;
  */
 class Stamp_My_Photos_Settings {
 
+	/**
+	 * How many photos the list of files at their old address names.
+	 */
+	const LISTED = 50;
+
 	const OPTION = 'stamp_my_photos_settings';
 	const PAGE   = 'stamp-my-photos';
 
@@ -33,6 +38,7 @@ class Stamp_My_Photos_Settings {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_notices', array( __CLASS__, 'setup_notice' ) );
 		add_action( 'wp_ajax_stamp_my_photos_preview', array( __CLASS__, 'ajax_preview' ) );
+		add_action( 'wp_ajax_stamp_my_photos_move', array( __CLASS__, 'ajax_move' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue' ) );
 		add_action( 'update_option_' . self::OPTION, array( __CLASS__, 'look_notice' ), 10, 2 );
 	}
@@ -785,8 +791,9 @@ class Stamp_My_Photos_Settings {
 			esc_attr( self::name( 'delete_originals' ) ),
 			checked( 1, (int) $s['delete_originals'], false ),
 			esc_html__( 'Delete the unwatermarked files after watermarking an existing image', 'stamp-my-photos' ),
-			esc_html__( 'Watermarking an existing image writes new files with a "-wm" name, so image CDNs and browsers pick up the stamped version straight away, and updates the posts that use it. Off (recommended): the clean files are kept, so the watermark can be changed or removed, but they stay reachable at their old addresses. On: the clean files are deleted, and the watermark can no longer be changed or removed. An old file that a post, an excerpt, a widget, a custom field, a page builder or another Media Library entry still uses is kept. This screen then lists it, and it is deleted when you delete the photo from the Media Library. When you update or remove a watermark, the files with the old mark stay for a week, because cached pages can still show them.', 'stamp-my-photos' )
+			esc_html__( 'Watermarking an existing image writes new files with a "-wm" name, so image CDNs and browsers pick up the stamped version straight away, and updates the posts that use it. Off (recommended): the clean files stay at their old addresses for a week, because cached pages can still show them, and then move to a private folder. The old addresses then stop working, also in e-mails you have sent and on other sites that show the photo. The watermark can be changed or removed at any time. On: the clean files are deleted at once, and the watermark can no longer be changed or removed. An old file that a post, an excerpt, a widget, a custom field, a page builder, a theme file or another Media Library entry still uses stays where it is, and this screen lists it. With this option on, it stays until you delete the photo from the Media Library. When you update or remove a watermark, the files with the old mark stay for a week as well.', 'stamp-my-photos' )
 		);
+		self::move_box();
 		printf(
 			'<p><label>%1$s <input type="date" name="%2$s" value="%3$s"></label></p><p class="description">%4$s</p>',
 			esc_html__( 'Bulk "Add watermark" skips images uploaded before', 'stamp-my-photos' ),
@@ -794,6 +801,121 @@ class Stamp_My_Photos_Settings {
 			esc_attr( $s['skip_before'] ),
 			esc_html__( 'Use this for older photos that already have a watermark baked in by hand. The day starts at midnight in your site\'s time zone. Leave empty to skip nothing.', 'stamp-my-photos' )
 		);
+	}
+
+	/**
+	 * Says how many photos have clean files at a public address, with a button
+	 * that moves them to the private folder.
+	 */
+	private static function move_box() {
+		list( $photos, $more ) = Stamp_My_Photos_Ondemand::staying( self::LISTED, true );
+		if ( $photos ) {
+			echo '<div class="stamp-my-photos-move">';
+			self::move_list( __( 'These unwatermarked files could not be deleted, because something else on your site still uses them, or because the search could not be finished. They are still at their old, public addresses, and are deleted when you delete the photo from the Media Library.', 'stamp-my-photos' ), $photos, $more );
+			echo '</div>';
+		}
+
+		$count = count( Stamp_My_Photos_Ondemand::public_photos() );
+		if ( ! $count ) {
+			return;
+		}
+		printf(
+			'<div class="stamp-my-photos-move" data-max="%11$d" data-endpoint="%1$s" data-nonce="%2$s" data-working="%3$s" data-done="%4$s" data-stay="%5$s" data-failed="%6$s" data-more="%7$s"><p class="stamp-my-photos-move-intro"><strong>%8$s</strong> %9$s</p><p><button type="button" class="button hide-if-no-js">%10$s</button> <span class="stamp-my-photos-move-status" role="status" aria-live="polite"></span></p>',
+			esc_url( admin_url( 'admin-ajax.php' ) ),
+			esc_attr( wp_create_nonce( 'stamp_my_photos_move' ) ),
+			/* translators: 1: photos done, 2: all photos. */
+			esc_attr__( 'Moving: %1$d of %2$d photos…', 'stamp-my-photos' ),
+			/* translators: %1$d: number of photos. */
+			esc_attr__( 'Finished. Photos moved just now: %1$d.', 'stamp-my-photos' ),
+			/* translators: %1$d: number of photos. */
+			esc_attr__( 'Photos with a file that is still at its old address: %1$d. The list below says which.', 'stamp-my-photos' ),
+			esc_attr__( 'The server did not answer as expected. Reload the page to see how many are left.', 'stamp-my-photos' ),
+			/* translators: %1$d: number of photos. */
+			esc_attr__( 'And %1$d more. Change these first.', 'stamp-my-photos' ),
+			esc_html(
+				sprintf(
+					/* translators: %d: number of photos. */
+					_n( '%d watermarked photo still has clean files at a public address.', '%d watermarked photos still have clean files at a public address.', $count, 'stamp-my-photos' ),
+					$count
+				)
+			),
+			esc_html__( 'Photos that you stamp now follow after a week, as long as the plugin is active. Use the button for photos that you stamped with version 1.0.0, or if you do not want to wait. Empty your page cache first if you stamped photos in the last few days: a cached page can still show the old files.', 'stamp-my-photos' ),
+			esc_html__( 'Move them to the private folder now', 'stamp-my-photos' ),
+			(int) self::LISTED
+		);
+		list( $photos, $more ) = Stamp_My_Photos_Ondemand::staying( self::LISTED );
+		self::move_list( __( 'These files are still at their old addresses. Most often a widget, a custom field or a theme file still uses them. Change it there, then use the button again.', 'stamp-my-photos' ), $photos, $more );
+		echo '</div>';
+	}
+
+	/**
+	 * A list of photos with files at their old address.
+	 *
+	 * @param string             $intro  Text above it.
+	 * @param array<int, string> $photos File names, by attachment ID.
+	 * @param int                $more   How many photos are not in the list.
+	 */
+	private static function move_list( $intro, array $photos, $more ) {
+		printf( '<div class="stamp-my-photos-move-list"%1$s><p>%2$s</p><ul>', $photos ? '' : ' hidden', esc_html( $intro ) );
+		foreach ( $photos as $id => $files ) {
+			$line = self::move_line( $id, $files );
+			printf( '<li><a href="%1$s">%2$s</a>: %3$s</li>', esc_url( $line['url'] ), esc_html( $line['name'] ), esc_html( $line['text'] ) );
+		}
+		if ( $more ) {
+			/* translators: %1$d: number of photos. */
+			printf( '<li>%s</li>', esc_html( sprintf( __( 'And %1$d more. Change these first.', 'stamp-my-photos' ), $more ) ) );
+		}
+		echo '</ul></div>';
+	}
+
+	/**
+	 * A line of the list of photos with files at their old address.
+	 *
+	 * @param int    $id   Attachment ID.
+	 * @param string $text File names, or why nothing was moved.
+	 * @return array{url:string, name:string, text:string}
+	 */
+	private static function move_line( $id, $text ) {
+		return array(
+			'url'  => admin_url( 'post.php?post=' . (int) $id . '&action=edit' ),
+			'name' => wp_basename( (string) get_post_meta( $id, '_wp_attached_file', true ) ),
+			'text' => $text,
+		);
+	}
+
+	/**
+	 * AJAX: moves the clean files of some photos to the private folder. The
+	 * script asks again, from the last photo on, until there are none left.
+	 */
+	public static function ajax_move() {
+		if ( ! check_ajax_referer( 'stamp_my_photos_move', 'nonce', false ) || ! current_user_can( 'manage_options' ) ) {
+			wp_send_json_error( null, 403 );
+		}
+		$after = isset( $_POST['after'] ) ? absint( $_POST['after'] ) : 0;
+		$ids   = Stamp_My_Photos_Ondemand::public_photos( $after );
+		$end   = time() + 5;
+		$out   = array(
+			'moved' => 0,
+			'stay'  => 0,
+			'after' => $after,
+			'left'  => count( $ids ),
+			'list'  => array(),
+		);
+		foreach ( $ids as $id ) {
+			$result = Stamp_My_Photos_Ondemand::move( $id );
+			if ( is_wp_error( $result ) || $result['stay'] ) {
+				++$out['stay'];
+				$out['list'][] = self::move_line( $id, is_wp_error( $result ) ? $result->get_error_message() : $result['names'] );
+			} else {
+				++$out['moved'];
+			}
+			$out['after'] = $id;
+			--$out['left'];
+			if ( time() >= $end ) {
+				break;
+			}
+		}
+		wp_send_json_success( $out );
 	}
 
 	/**
